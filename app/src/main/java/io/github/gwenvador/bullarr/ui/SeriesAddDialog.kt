@@ -332,7 +332,12 @@ fun AssignSeriesDialog(
                                 val vid = o.optInt("id").takeIf { it > 0 }
                                 val on = if (pickedVolume != null) pickedVolume == vid else k == kind && n != null && volume == n.toString()
                                 val label = io.github.gwenvador.bullarr.data.volumeLabel(o).ifBlank { "Sans numéro" }
+                                // Titre Bédéthèque, sinon celui du fichier possédé (série pas encore liée à Bédéthèque).
                                 val title = o.optString("bedetheque_title", "").takeIf { it.isNotBlank() && it != "null" }
+                                    ?: runCatching {
+                                        (o.optJSONObject("comicinfo") ?: o.optString("comicinfo", "").takeIf { it.startsWith("{") }?.let { org.json.JSONObject(it) })
+                                            ?.optString("title", "")
+                                    }.getOrNull()?.takeIf { it.isNotBlank() && it != "null" }
                                 Row(
                                     Modifier.fillMaxWidth().clickable {
                                         // Intégrale, HS ou one-shot sans numéro : choisis quand même (le serveur les retrouve par le titre).

@@ -142,9 +142,10 @@ class DownloadController(private val scope: CoroutineScope, private val api: () 
             items.forEach { item ->
                 try { downloadRelease(client, item, seriesId); sent++ } catch (e: Exception) { errors += e.readable() }
             }
+            val search = searchOtherVolumes(client, seriesId, sent > 0)
             snackbar?.currentSnackbarData?.dismiss()
             snackbar?.showSnackbar("« ${first.seriesTitle} » : " + (if (known) "" else "série ajoutée, ") + "$sent album(s) envoyé(s)" +
-                (if (errors.isNotEmpty()) ", ${errors.size} en échec : ${errors.first()}" else "."))
+                (if (errors.isNotEmpty()) ", ${errors.size} en échec : ${errors.first()}" else "") + search + ".")
         }
     }
 
@@ -173,14 +174,37 @@ class DownloadController(private val scope: CoroutineScope, private val api: () 
                         return@launch
                     }
                 }
-                val dest = downloadRelease(client, item, seriesId)
+                val sentTo = try {
+                    "téléchargement envoyé à " + downloadRelease(client, item, seriesId)
+                } catch (e: Exception) {
+                    if (known) throw e
+                    "envoi impossible : ${e.readable()}"
+                }
+                val search = searchOtherVolumes(client, seriesId, !sentTo.startsWith("envoi impossible"))
                 snackbar?.currentSnackbarData?.dismiss()
-                snackbar?.showSnackbar("« ${item.seriesTitle} » : " + (if (known) "" else "série ajoutée, ") + "téléchargement envoyé à $dest.")
+                snackbar?.showSnackbar("« ${item.seriesTitle} » : " + (if (known) "" else "série ajoutée, ") + sentTo + search + ".")
             } catch (e: Exception) {
                 snackbar?.currentSnackbarData?.dismiss()
                 snackbar?.showSnackbar("« ${item.seriesTitle} » : ${e.readable()}")
             }
         }
+    }
+
+    /**
+     * Étape 3 du ⚡ du site (addSeriesAndDownloadNouveautes) : si « Télécharger automatiquement à
+     * l'ajout » est actif, cherche les autres tomes manquants. Le serveur saute ceux qui viennent
+     * de partir (déjà suivis pour la série). Renvoie le complément du message, vide si l'option est coupée.
+     */
+    private suspend fun searchOtherVolumes(client: BullarrApi, seriesId: Int, sentSomething: Boolean): String = try {
+        if (client.getObject("api/import/config").optBoolean("auto_acquire_on_add_enabled", false)) {
+            val res = client.postObject("api/bedetheque/auto-acquire/run", JSONObject().put("series_id", seriesId))
+            val count = res.optInt("count", 0)
+            val other = if (sentSomething) "autre${if (count > 1) "s " else " "}" else ""
+            if (res.optBoolean("started", false)) " ; recherche des $count ${other}tome${if (count > 1) "s" else ""} manquant${if (count > 1) "s" else ""} lancée"
+            else " ; aucun ${if (sentSomething) "autre " else ""}tome manquant"
+        } else ""
+    } catch (e: Exception) {
+        " ; recherche des tomes manquants impossible : ${e.readable()}"
     }
 
     private suspend fun resolveSeries(client: BullarrApi, item: NewsItem): Int {
