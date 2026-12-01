@@ -260,6 +260,8 @@ fun NewsScreen(vm: AppViewModel, onOpenSeries: (Int, String) -> Unit) {
         // dont le serveur a souvent déjà la réponse en base.
         // Genre connu mais sans tags : redemandé aussi, le serveur a pu lire la fiche depuis.
         var missing = wantedUrls.filter { it !in genres || it !in metas }
+        // Fiches dont le serveur n'a pas encore lu les tags (meta_pending) : redemandées aux tours suivants.
+        val metaPending = HashSet<String>()
         var rounds = 0
         while (missing.isNotEmpty() && rounds++ < 20) {
             var progress = false
@@ -274,6 +276,7 @@ fun NewsScreen(vm: AppViewModel, onOpenSeries: (Int, String) -> Unit) {
                     val entry = answered.optJSONObject(url)
                     genres[url] = entry?.str("kind")
                     bdtMetaTags(entry?.optJSONObject("meta")).takeIf { it.isNotEmpty() }?.let { metas[url] = it }
+                    if (entry?.optBoolean("meta_pending") == true && url !in metas) metaPending += url else metaPending -= url
                     progress = true
                 }
                 if (o.optInt("pending") > 0) pending = true
@@ -281,7 +284,7 @@ fun NewsScreen(vm: AppViewModel, onOpenSeries: (Int, String) -> Unit) {
                 if (o.optBoolean("limited")) limited = true
             }
             originStore.save(genres, metas)
-            missing = wantedUrls.filter { it !in genres }
+            missing = wantedUrls.filter { it !in genres || it in metaPending }
             // Plus rien à lire, ou Bédéthèque en pause / limite atteinte sans aucun progrès : on s'arrête.
             if (!pending || (limited && !progress)) break
             kotlinx.coroutines.delay(if (progress) 300 else 5_000)
