@@ -278,10 +278,17 @@ private fun Reader(
         }
     }
     val spread = spreads.getOrElse(pager.currentPage) { listOf(0) }
-    val current = if (webtoon) listPage else spread.first()
-    val atEnd = if (webtoon) listPage == total - 1 else spread.last() == total - 1
-    SideEffect { lastSeen[0] = current }
-    LaunchedEffect(webtoon) { if (webtoon) list.scrollToItem(lastSeen[0]) else pager.scrollToPage(spreadOf(lastSeen[0])) }
+    // Mode dont la position est à jour : juste après un changement de mode, la vue qu'on vient d'ouvrir
+    // a encore sa vieille position ; on garde la page vue jusqu'à ce qu'elle y soit amenée.
+    var syncedWebtoon by remember { mutableStateOf(webtoon) }
+    val synced = syncedWebtoon == webtoon
+    val current = if (!synced) lastSeen[0] else if (webtoon) listPage else spread.first()
+    val atEnd = if (!synced) current == total - 1 else if (webtoon) listPage == total - 1 else spread.last() == total - 1
+    SideEffect { if (synced) lastSeen[0] = current }
+    LaunchedEffect(webtoon) {
+        if (webtoon) list.scrollToItem(lastSeen[0]) else pager.scrollToPage(spreadOf(lastSeen[0]))
+        syncedWebtoon = webtoon
+    }
 
     // Barres masquées après quelques secondes.
     LaunchedEffect(bars, barsTick) { if (bars) { delay(3500); bars = false } }
