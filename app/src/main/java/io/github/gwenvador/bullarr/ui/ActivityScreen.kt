@@ -227,6 +227,20 @@ fun ActivityScreen(vm: AppViewModel, snackbar: SnackbarHostState) {
             }
         }
     }
+    // Même série pour plusieurs suivis, chacun avec son tome.
+    fun assignEach(seriesId: Int, targets: List<Pair<Int, VolumeTarget?>>, importNow: Boolean) {
+        selected = emptyList()
+        scope.launch {
+            var failed: String? = null
+            targets.forEach { (tid, target) ->
+                try {
+                    api.postObject("api/activity/update-tracking", JSONObject().put("tracking_id", tid).put("series_id", seriesId).also { target?.putInto(it) })
+                } catch (e: Exception) { failed = e.readable() }
+            }
+            if (importNow && failed == null) runImport { manualImport(api, targets.map { it.first }.toSet()) }
+            else { snackbar.showSnackbar(failed ?: "${targets.size} téléchargement(s) assigné(s)"); refresh() }
+        }
+    }
     status?.let { st ->
         st.clients.forEach { c -> c.items.forEach { item ->
             val key = "a-${c.client}-${item.clientId ?: item.name}"
@@ -262,7 +276,19 @@ fun ActivityScreen(vm: AppViewModel, snackbar: SnackbarHostState) {
         },
         dismissButton = { TextButton(onClick = { confirmImport = false }) { Text("Annuler") } },
     )
-    if (assigning) AssignSeriesDialog(vm, selected.count { it in trackers }, guessSeriesName(selected.firstOrNull()?.let { names[it] }), onDismiss = { assigning = false }, onAddNew = { addingFor = selected.mapNotNull { trackers[it] }; adding = true }, onPick = { sid, vol, now -> assign(sid, vol, importNow = now) })
+    // Plusieurs téléchargements cochés : la série est choisie une seule fois pour tous ;
+    // chacun garde son propre tome, lu dans son nom (sinon trouvé à l'import).
+    if (assigning) {
+        val items = selected.mapNotNull { k -> trackers[k]?.let { it to (names[k] ?: "") } }.distinctBy { it.first }
+        AssignSeriesDialog(vm, items.size, guessSeriesName(items.firstOrNull()?.second),
+            bulkItems = items.map { it.second to tomeFromName(it.second) },
+            onDismiss = { assigning = false },
+            onAddNew = { addingFor = items.map { it.first }; adding = true },
+            onPick = { sid, vol, now ->
+                if (items.size == 1) assign(sid, vol, only = items.map { it.first }, importNow = now)
+                else assignEach(sid, items.map { (tid, name) -> tid to tomeFromName(name)?.let { VolumeTarget(VolumeKind.Tome, it) } }, now)
+            })
+    }
     resolving?.let { (tid, name) ->
         val file = resolvingFile
         AssignSeriesDialog(vm, 1, guessSeriesName(name), onDismiss = { resolving = null },
@@ -813,3 +839,11 @@ private suspend fun retryImportFile(api: io.github.gwenvador.bullarr.data.Bullar
         else -> r.str("error") ?: "Nouvelle vérification impossible."
     }
 }
+
+/** Numéro de tome lu dans un nom de fichier : [T02], T02, Tome 2, « - 02 - ». */
+internal fun tomeFromName(name: String): Int? = listOf(
+    Regex("""\[T(\d{1,3})]""", RegexOption.IGNORE_CASE),
+    Regex("""(?<![A-Za-z0-9])T(\d{1,3})(?![0-9])""", RegexOption.IGNORE_CASE),
+    Regex("""Tome[ ._-]*(\d{1,3})""", RegexOption.IGNORE_CASE),
+    Regex(""" - (\d{1,3}) - """),
+).firstNotNullOfOrNull { it.find(name)?.groupValues?.get(1)?.toIntOrNull() }

@@ -131,7 +131,8 @@ fun SeriesAddDialog(vm: AppViewModel, onDismiss: () -> Unit, initialQuery: Strin
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
-                    value = query, onValueChange = { query = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    // Nom long (tiré d'un fichier) : visible en entier sur plusieurs lignes, pas de défilement de côté.
+                    value = query, onValueChange = { query = it.replace('\n', ' ') }, maxLines = 4, modifier = Modifier.fillMaxWidth(),
                     label = { Text("Nom de la série (ou lien Bédéthèque)") },
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     keyboardActions = KeyboardActions(onSearch = { search() }),
@@ -200,6 +201,8 @@ fun AssignSeriesDialog(
     fileName: String? = null,
     /** Un seul fichier à importer (pas de suivi à modifier) : un seul bouton « Importer ». */
     importOnly: Boolean = false,
+    /** Plusieurs téléchargements : (nom, tome lu dans le nom). Une seule série pour tous, pas de choix de tome. */
+    bulkItems: List<Pair<String, Int?>>? = null,
     onPick: (seriesId: Int, target: VolumeTarget?, importNow: Boolean) -> Unit,
 ) {
     androidx.compose.runtime.LaunchedEffect(vm.api) { vm.loadLibrary() }
@@ -259,7 +262,7 @@ fun AssignSeriesDialog(
                 // Le fichier concerné, pour savoir de quoi il s'agit.
                 fileName?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) }
                 val fixedSeries = vm.series.firstOrNull { it.id == chosen }?.takeIf { !changing }
-                if (fixedSeries == null) OutlinedTextField(value = query, onValueChange = { query = it; changing = true }, singleLine = true, label = { Text("Série") }, modifier = Modifier.fillMaxWidth())
+                if (fixedSeries == null) OutlinedTextField(value = query, onValueChange = { query = it.replace('\n', ' '); changing = true }, maxLines = 4, label = { Text("Série") }, modifier = Modifier.fillMaxWidth())
                 if (vm.series.isEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
                 if (fixedSeries == null && vm.series.isNotEmpty() && matches.isEmpty()) Text(
                     "Aucune série ne correspond : raccourcissez le nom, ou créez la série avec « Nouvelle série… ».",
@@ -287,8 +290,25 @@ fun AssignSeriesDialog(
                     }
                 }
                 if (fixedSeries == null) TextButton(onClick = { onDismiss(); onAddNew() }) { Text("Série absente ? Nouvelle série…") }
+                // Plusieurs téléchargements : chacun garde son tome, lu dans son nom.
+                if (bulkItems != null) {
+                    Text("Tome de chaque téléchargement", style = MaterialTheme.typography.labelLarge)
+                    LazyColumn(Modifier.heightIn(max = 220.dp)) {
+                        items(bulkItems) { (name, n) ->
+                            Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text(name, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                Text(
+                                    n?.let { "Tome $it" } ?: "Tome lu à l'import", style = MaterialTheme.typography.labelMedium,
+                                    color = if (n != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(start = 8.dp),
+                                )
+                            }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        }
+                    }
+                }
                 // Type et numéro sur une seule ligne (le type en menu, le numéro à côté).
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (bulkItems == null) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     var kindMenu by remember { mutableStateOf(false) }
                     Box {
                         androidx.compose.material3.OutlinedButton(onClick = { kindMenu = true }) { Text(kind.label) }
@@ -313,7 +333,7 @@ fun AssignSeriesDialog(
                         keyboardOptions = KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number),
                     )
                 }
-                if (chosen != null) {
+                if (bulkItems == null && chosen != null) {
                     val vols = seriesVolumes
                     if (vols == null) LinearProgressIndicator(Modifier.fillMaxWidth())
                     else if (vols.isNotEmpty()) {
