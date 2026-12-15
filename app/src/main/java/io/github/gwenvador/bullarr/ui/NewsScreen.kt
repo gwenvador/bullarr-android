@@ -210,9 +210,28 @@ fun NewsScreen(vm: AppViewModel, onOpenSeries: (Int, String) -> Unit) {
         }
     }
     LaunchedEffect(api) { if (feeds.isEmpty()) loadAll(refresh = false) }
+    // Met à jour uniquement les entrées modifiées en mémoire (sans recharger tous les flux).
+    fun updateMatchedInPlace(entries: List<NewsItem>, seriesId: Int?, title: String, bedethequeUrl: String?) {
+        val targets = entries.toSet()
+        val byType = entries.map { it.type }.toSet()
+        byType.forEach { t ->
+            val current = feeds[t] ?: return@forEach
+            feeds[t] = current.map { item ->
+                if (item !in targets) item
+                else item.copy(
+                    seriesId = seriesId,
+                    seriesTitle = title.ifBlank { item.seriesTitle },
+                    bedethequeUrl = bedethequeUrl?.takeIf { it.isNotBlank() } ?: if (seriesId == null) null else item.bedethequeUrl,
+                    inLibrary = seriesId != null,
+                    owned = if (seriesId == null) false else item.owned,
+                )
+            }
+        }
+    }
     // Un album, ou tous les albums d'un groupe (crayon de l'en-tête) : endpoint unique POST /api/nouveautes/match.
-    suspend fun applySeries(entries: List<NewsItem>, seriesId: Int) {
-        matchNewsItems(api, entries, seriesId = seriesId)
+    suspend fun applySeries(entries: List<NewsItem>, seriesId: Int, fallbackTitle: String) {
+        val res = matchNewsItems(api, entries, seriesId = seriesId)
+        updateMatchedInPlace(entries, seriesId, res.str("title") ?: fallbackTitle, res.str("bedetheque_url"))
     }
     var nameOnlyFor by remember { mutableStateOf<List<NewsItem>?>(null) }
     groupMenu?.let { members -> NewsGroupActions(vm, members, onDismiss = { groupMenu = null }, onPickSeries = { pickFor = members }, onOpenSeries = onOpenSeries) }
@@ -226,16 +245,18 @@ fun NewsScreen(vm: AppViewModel, onOpenSeries: (Int, String) -> Unit) {
             pickFor = null
         }, onPick = { series ->
             pickFor = null
-            launchAction(scope, context, "Série « ${series.title} » rattachée${attached(entries)}", then = { scope.launch { loadAll(refresh = false) } }) {
-                applySeries(entries, series.id)
+            launchAction(scope, context, "Série « ${series.title} » rattachée${attached(entries)}") {
+                applySeries(entries, series.id, series.title)
             }
         })
     }
     nameOnlyFor?.let { entries ->
-        NewsNameOnlyDialog(vm, initialQuery = entries.first().seriesTitle, fullFilename = entries.first().rawHint, onDismiss = { nameOnlyFor = null }) { title, url ->
+        val guessed = io.github.gwenvador.bullarr.data.newsGuessSeriesTitle(entries.first().rawHint).ifBlank { entries.first().seriesTitle }
+        NewsNameOnlyDialog(vm, initialQuery = guessed, fullFilename = entries.first().rawHint, onDismiss = { nameOnlyFor = null }) { title, url ->
             nameOnlyFor = null
-            launchAction(scope, context, "Nom « $title » associé${attached(entries)}", then = { scope.launch { loadAll(refresh = false) } }) {
-                matchNewsItems(api, entries, title = title, bedethequeUrl = url)
+            launchAction(scope, context, "Nom « $title » associé${attached(entries)}") {
+                val res = matchNewsItems(api, entries, title = title, bedethequeUrl = url)
+                updateMatchedInPlace(entries, null, res.str("title") ?: title, res.str("bedetheque_url") ?: url)
             }
         }
     }
@@ -243,10 +264,9 @@ fun NewsScreen(vm: AppViewModel, onOpenSeries: (Int, String) -> Unit) {
         SeriesAddDialog(vm, onDismiss = { addingFor = null }, initialQuery = entries.first().seriesTitle, onAdded = { sid, title ->
             addingFor = null
             launchAction(scope, context, "Série « $title » créée et rattachée${attached(entries)}", then = {
-                scope.launch { loadAll(refresh = false) }
                 vm.section = Section.Library; vm.openSeriesById(sid, title)
             }) {
-                applySeries(entries, sid)
+                applySeries(entries, sid, title)
             }
         })
     }
@@ -571,7 +591,7 @@ private fun NewsNameOnlyDialog(
                     },
                 ) { Text(if (searching) "Recherche…" else "Chercher sur Bédéthèque") }
                 Spacer(Modifier.weight(1f))
-                TextButton(enabled = name.isNotBlank(), onClick = { onConfirm(name.trim(), pickedUrl) }) {
+                androidx.compose.material3.Button(enabled = name.isNotBlank(), onClick = { onConfirm(name.trim(), pickedUrl) }) {
                     Text("Valider")
                 }
             }

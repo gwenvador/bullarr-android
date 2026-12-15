@@ -63,6 +63,8 @@ import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.foundation.layout.height
 import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.automirrored.outlined.ViewList
 import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.outlined.ArrowDownward
@@ -112,6 +114,8 @@ fun LibraryScreen(vm: AppViewModel, onOpen: (SeriesSummary) -> Unit) {
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val offlineBySeries = remember(vm.offline.version) { vm.offline.downloadedBySeries() }
     val context = androidx.compose.ui.platform.LocalContext.current
+    val uiPrefs = remember(context) { context.getSharedPreferences("library_ui", android.content.Context.MODE_PRIVATE) }
+    var showPosterDetails by remember { androidx.compose.runtime.mutableStateOf(uiPrefs.getBoolean("poster_details_visible", true)) }
     androidx.activity.compose.BackHandler(enabled = selected.isNotEmpty()) { selected = emptyList() }
     // Appui long sur une série : menu pour l'ajouter / la retirer des favoris et de « à lire plus tard ».
     var menuFor by remember { androidx.compose.runtime.mutableStateOf<SeriesSummary?>(null) }
@@ -239,7 +243,23 @@ fun LibraryScreen(vm: AppViewModel, onOpen: (SeriesSummary) -> Unit) {
             // taille des miniatures sur la même ligne, à droite.
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp)) {
                 LibraryPicker(vm, Modifier.weight(1f))
-                if (vm.libraryGrid) SizeSlider(vm.libraryCellSize, { vm.chooseLibraryCellSize(it) }, 80f..200f, Modifier.padding(end = 4.dp))
+                if (vm.libraryGrid) {
+                    IconButton(
+                        onClick = {
+                            showPosterDetails = !showPosterDetails
+                            uiPrefs.edit().putBoolean("poster_details_visible", showPosterDetails).apply()
+                        },
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Icon(
+                            if (showPosterDetails) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,
+                            contentDescription = if (showPosterDetails) "Masquer les détails sur les miniatures" else "Afficher les détails sur les miniatures",
+                            tint = if (showPosterDetails) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    SizeSlider(vm.libraryCellSize, { vm.chooseLibraryCellSize(it) }, 80f..200f, Modifier.padding(end = 4.dp))
+                }
             }
             vm.selectedLibrary?.let { lib ->
                 Text(
@@ -374,7 +394,7 @@ fun LibraryScreen(vm: AppViewModel, onOpen: (SeriesSummary) -> Unit) {
                     item(key = "header", span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }) { header() }
                     items(filtered.size, key = { filtered[it].id }) { i ->
                         val s = filtered[i]
-                        SeriesCell(s, vm.coverUrl(s.coverPath), selected = s.id in selected, offline = offlineOf(s), onLongClick = { longClick(s) }) { click(s) }
+                        SeriesCell(s, vm.coverUrl(s.coverPath), selected = s.id in selected, offline = offlineOf(s), showDetails = showPosterDetails, onLongClick = { longClick(s) }) { click(s) }
                     }
                     if (q.isNotBlank()) item(key = "add", span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }) { addRow() }
                 }
@@ -439,7 +459,7 @@ private fun ContinueReading(vm: AppViewModel, recent: List<io.github.gwenvador.b
 /** Case de la grille : pastille En cours/Finie en haut à gauche, ratio possédés/parus en bas à droite, titre et volumes dessous. */
 @Composable
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-private fun SeriesCell(s: SeriesSummary, cover: String?, selected: Boolean, offline: Int, onLongClick: () -> Unit, onClick: () -> Unit) {
+private fun SeriesCell(s: SeriesSummary, cover: String?, selected: Boolean, offline: Int, showDetails: Boolean = true, onLongClick: () -> Unit, onClick: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     val white = androidx.compose.ui.graphics.Color.White
     val rawStatus = (s.bedethequeStatus ?: "").lowercase()
@@ -474,7 +494,7 @@ private fun SeriesCell(s: SeriesSummary, cover: String?, selected: Boolean, offl
                     Icons.Filled.CheckCircle, contentDescription = "Sélectionnée", tint = cs.primary,
                     modifier = Modifier.align(Alignment.TopStart).padding(6.dp).size(24.dp).background(cs.surface, androidx.compose.foundation.shape.CircleShape),
                 )
-            } else if (statusBadge != null) {
+            } else if (showDetails && statusBadge != null) {
                 Row(
                     Modifier.align(Alignment.TopStart).padding(6.dp)
                         .background(statusBadge.second, androidx.compose.foundation.shape.CircleShape)
@@ -496,7 +516,7 @@ private fun SeriesCell(s: SeriesSummary, cover: String?, selected: Boolean, offl
                 if (s.toReadLater) Icon(Icons.Filled.Bookmark, contentDescription = "À lire plus tard", tint = white, modifier = Modifier.size(13.dp))
                 if (offline > 0) Icon(Icons.Outlined.OfflinePin, contentDescription = "$offline album(s) hors ligne", tint = white, modifier = Modifier.size(13.dp))
             }
-            Box(
+            if (showDetails) Box(
                 Modifier.align(Alignment.BottomEnd).padding(6.dp)
                     .background(
                         if (allRead) androidx.compose.ui.graphics.Color(0xE62563EB) else androidx.compose.ui.graphics.Color(0xD60F121A),
@@ -511,11 +531,13 @@ private fun SeriesCell(s: SeriesSummary, cover: String?, selected: Boolean, offl
             }
             ReadProgressBar(s, Modifier.align(Alignment.BottomCenter).clip(RoundedCornerShape(bottomStart = 10.dp, bottomEnd = 10.dp)))
         }
-        Spacer(Modifier.height(4.dp))
-        Text(s.title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            lineHeight = 16.sp, modifier = Modifier.padding(horizontal = 2.dp))
-        val volLabel = "${s.volumeCount} ${if (s.volumeCount > 1) "volumes" else "volume"}"
-        Text(volLabel, style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant, maxLines = 1, modifier = Modifier.padding(start = 2.dp, end = 2.dp, bottom = 4.dp))
+        if (showDetails) {
+            Spacer(Modifier.height(4.dp))
+            Text(s.title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                lineHeight = 16.sp, modifier = Modifier.padding(horizontal = 2.dp))
+            val volLabel = "${s.volumeCount} ${if (s.volumeCount > 1) "volumes" else "volume"}"
+            Text(volLabel, style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant, maxLines = 1, modifier = Modifier.padding(start = 2.dp, end = 2.dp, bottom = 4.dp))
+        }
     }
 }
 
@@ -580,7 +602,7 @@ private fun SeriesRow(s: SeriesSummary, cover: String?, selected: Boolean, offli
             .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box {
+        Box(Modifier.width(52.dp).clip(RoundedCornerShape(6.dp))) {
             Cover(cover, 52.dp)
             ReadProgressBar(s, Modifier.align(Alignment.BottomCenter), height = 3.dp)
         }

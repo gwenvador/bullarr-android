@@ -145,7 +145,7 @@ suspend fun matchNewsItems(
     seriesId: Int? = null,
     title: String = "",
     bedethequeUrl: String = "",
-) {
+): JSONObject {
     val arr = org.json.JSONArray()
     items.forEach { item ->
         val source = when (item.type) {
@@ -167,11 +167,12 @@ suspend fun matchNewsItems(
     if (seriesId != null) body.put("series_id", seriesId)
     if (title.isNotBlank()) body.put("title", title.trim())
     if (bedethequeUrl.isNotBlank()) body.put("bedetheque_url", bedethequeUrl.trim())
-    api.postObject("api/nouveautes/match", body)
+    return api.postObject("api/nouveautes/match", body)
 }
 
-suspend fun setNewsSeries(api: BullarrApi, item: NewsItem, seriesId: Int) =
+suspend fun setNewsSeries(api: BullarrApi, item: NewsItem, seriesId: Int) {
     matchNewsItems(api, listOf(item), seriesId = seriesId)
+}
 
 fun parseEbdz(o: JSONObject): List<NewsItem> = o.optJSONArray("sessions").objects().flatMap { s ->
     val date = s.str("scraped_at")?.take(16)
