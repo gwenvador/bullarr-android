@@ -135,22 +135,43 @@ fun parseTelegram(o: JSONObject): List<NewsItem> = o.optJSONArray("files").objec
 }
 
 /**
- * Rattache une entrée de Nouveautés à une série (ou la change) avec les mêmes routes que le site :
- * RSS et Telegram par nom de fichier ou lien, EBDZ par identifiant de sujet.
+ * Endpoint unique de Nouveautés (POST /api/nouveautes/match) : rattache une ou plusieurs
+ * entrées (RSS, Telegram ou EBDZ) à une série existante (`seriesId`) ou uniquement à un nom
+ * / une fiche Bédéthèque (`title` + `bedethequeUrl`) sans créer la série sur le serveur.
  */
-suspend fun setNewsSeries(api: BullarrApi, item: NewsItem, seriesId: Int) {
-    when (item.type) {
-        NewsType.RSS -> api.postObject(
-            "api/ebdz/rss/match-override",
-            JSONObject().put("link", item.raw.str("link") ?: "").put("title", item.raw.str("title") ?: item.title).put("series_id", seriesId),
+suspend fun matchNewsItems(
+    api: BullarrApi,
+    items: List<NewsItem>,
+    seriesId: Int? = null,
+    title: String = "",
+    bedethequeUrl: String = "",
+) {
+    val arr = org.json.JSONArray()
+    items.forEach { item ->
+        val source = when (item.type) {
+            NewsType.RSS -> "rss"
+            NewsType.TELEGRAM -> "telegram"
+            NewsType.EBDZ -> "ebdz"
+        }
+        arr.put(
+            JSONObject()
+                .put("source", source)
+                .put("thread_id", item.raw.str("thread_id") ?: "")
+                .put("thread_url", item.raw.str("url") ?: "")
+                .put("link", item.raw.str("link") ?: "")
+                .put("item_title", item.raw.str("title") ?: item.title)
+                .put("filename", item.raw.str("filename") ?: item.title),
         )
-        NewsType.TELEGRAM -> api.postObject(
-            "api/telegram-channels/match-override",
-            JSONObject().put("filename", item.raw.str("filename") ?: item.title).put("series_id", seriesId),
-        )
-        NewsType.EBDZ -> api.postObject("api/series/$seriesId/ebdz-match", JSONObject().put("thread_id", item.raw.str("thread_id") ?: ""))
     }
+    val body = JSONObject().put("items", arr)
+    if (seriesId != null) body.put("series_id", seriesId)
+    if (title.isNotBlank()) body.put("title", title.trim())
+    if (bedethequeUrl.isNotBlank()) body.put("bedetheque_url", bedethequeUrl.trim())
+    api.postObject("api/nouveautes/match", body)
 }
+
+suspend fun setNewsSeries(api: BullarrApi, item: NewsItem, seriesId: Int) =
+    matchNewsItems(api, listOf(item), seriesId = seriesId)
 
 fun parseEbdz(o: JSONObject): List<NewsItem> = o.optJSONArray("sessions").objects().flatMap { s ->
     val date = s.str("scraped_at")?.take(16)

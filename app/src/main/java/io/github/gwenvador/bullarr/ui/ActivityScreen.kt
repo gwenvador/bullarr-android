@@ -248,7 +248,7 @@ fun ActivityScreen(vm: AppViewModel, snackbar: SnackbarHostState) {
             names[key] = item.seriesTitle ?: item.name
             if (tid != null) trackers[key] = tid
             if (tid != null) deleters[key] = { api.postObject("api/activity/pending/remove", JSONObject().put("id", tid)); Unit }
-            else if (item.clientId != null && c.client in removeUrls) deleters[key] = { api.postObject(removeUrls.getValue(c.client), JSONObject().put("id", item.clientId)); Unit }
+            else if (item.clientId != null && c.client in removeUrls) deleters[key] = { api.postObject(removeUrls.getValue(c.client), JSONObject().put("id", item.clientId).put("name", item.name)); Unit }
         } }
         st.pending.forEach { p -> trackers["p-${p.id}"] = p.id; names["p-${p.id}"] = p.seriesTitle ?: p.title }
         st.pending.forEach { p -> deleters["p-${p.id}"] = { api.postObject("api/activity/pending/remove", JSONObject().put("id", p.id)); Unit } }
@@ -459,7 +459,7 @@ fun ActivityScreen(vm: AppViewModel, snackbar: SnackbarHostState) {
                             toDelete = (item.name) to suspend {
                                 val tid = item.trackingId
                                 if (tid != null) api.postObject("api/activity/pending/remove", JSONObject().put("id", tid))
-                                else api.postObject(removeUrls.getValue(c.client), JSONObject().put("id", item.clientId))
+                                else api.postObject(removeUrls.getValue(c.client), JSONObject().put("id", item.clientId).put("name", item.name))
                                 Unit
                             }
                         }) else null,

@@ -116,7 +116,8 @@ fun SeriesAddDialog(vm: AppViewModel, onDismiss: () -> Unit, initialQuery: Strin
             try {
                 val res = api.postObject("api/bedetheque/add-series", JSONObject().put("url", url).put("library_id", lib.id))
                 val id = res.int("series_id") ?: throw io.github.gwenvador.bullarr.data.ApiException("Ajout de la série impossible : la réponse ne contient pas d'identifiant.")
-                android.widget.Toast.makeText(app, "Série ajoutée : $title", android.widget.Toast.LENGTH_SHORT).show()
+                val msg = "« $title » ajoutée" + if (res.optBoolean("auto_acquire_started")) ", recherche des tomes lancée" else ""
+                android.widget.Toast.makeText(app, msg, android.widget.Toast.LENGTH_LONG).show()
                 vm.loadLibrary(force = true)
                 onAdded(id, title)
             } catch (e: Exception) {

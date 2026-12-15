@@ -227,6 +227,34 @@ fun SeriesScreen(vm: AppViewModel, summary: SeriesSummary, onBack: () -> Unit, o
     // Un traitement en cours : la fiche se relit toutes les 5 s pour suivre son avancement.
     val upscaling = detail?.volumes?.any { it.upscaleBusy } == true
     LaunchedEffect(upscaling) { while (upscaling) { kotlinx.coroutines.delay(5000); attempt++ } }
+    // Recherche automatique en cours (à l'ajout ou lancée depuis la fiche) : suivi via /api/bedetheque/auto-acquire/status/<id>.
+    var autoAcquireRunning by remember(summary.id) { mutableStateOf(false) }
+    var autoAcquireSummary by remember(summary.id) { mutableStateOf<String?>(null) }
+    var autoAcquireTrigger by remember(summary.id) { mutableIntStateOf(0) }
+    LaunchedEffect(summary.id, autoAcquireTrigger, vm.isReader) {
+        if (vm.isReader) return@LaunchedEffect
+        var sawRunning = false
+        val startedAt = System.currentTimeMillis()
+        while (true) {
+            val st = runCatching { api.getObject("api/bedetheque/auto-acquire/status/${summary.id}") }.getOrNull() ?: break
+            if (st.optBoolean("running")) {
+                sawRunning = true
+                autoAcquireRunning = true
+                autoAcquireSummary = null
+                kotlinx.coroutines.delay(3000)
+            } else if (autoAcquireTrigger > 0 && !sawRunning && System.currentTimeMillis() - startedAt < 10_000) {
+                // Laisse quelques secondes au fil serveur pour démarrer juste après le clic.
+                kotlinx.coroutines.delay(1500)
+            } else {
+                if (sawRunning) {
+                    autoAcquireSummary = st.str("summary") ?: "Recherche automatique terminée."
+                    attempt++
+                }
+                autoAcquireRunning = false
+                break
+            }
+        }
+    }
     // Avancement Komga de chaque tome (comme le site), relu à chaque rechargement et en sortant du lecteur.
     var komga by remember(summary.id) { mutableStateOf<Map<Int, io.github.gwenvador.bullarr.data.KomgaVolumeProgress>>(emptyMap()) }
     LaunchedEffect(summary.id, attempt) {
@@ -297,6 +325,31 @@ fun SeriesScreen(vm: AppViewModel, summary: SeriesSummary, onBack: () -> Unit, o
                     },
                 ) { seriesMenu = true }
             }
+            if (autoAcquireRunning || autoAcquireSummary != null) item(key = "auto-acquire-banner") {
+                androidx.compose.material3.Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (autoAcquireRunning) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Text("Recherche automatique des tomes manquants en cours…", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                        } else {
+                            Icon(Icons.Outlined.Radar, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Text(autoAcquireSummary ?: "", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                            IconButton(onClick = { autoAcquireSummary = null }, modifier = Modifier.size(28.dp)) {
+                                Icon(Icons.Outlined.Close, contentDescription = "Fermer", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+            }
             if (d != null) {
                 val owned = d.volumes.count { it.covered }
                 item {
@@ -326,7 +379,9 @@ fun SeriesScreen(vm: AppViewModel, summary: SeriesSummary, onBack: () -> Unit, o
                                     onClick = {
                                         searchMenu = false
                                         // Même route que le site : POST /api/bedetheque/auto-acquire/run.
-                                        launchAction(scope, context, "Recherche automatique lancée") {
+                                        launchAction(scope, context, "Recherche automatique lancée", then = {
+                                            autoAcquireRunning = true; autoAcquireSummary = null; autoAcquireTrigger++
+                                        }) {
                                             val res = api.postObject("api/bedetheque/auto-acquire/run", org.json.JSONObject().put("series_id", d.id))
                                             if (!res.optBoolean("success", true)) throw io.github.gwenvador.bullarr.data.ApiException(res.str("error") ?: "Recherche automatique impossible")
                                         }

@@ -436,11 +436,29 @@ private fun ContinueReading(vm: AppViewModel, recent: List<io.github.gwenvador.b
     }
 }
 
-/** Case de la grille : couverture arrondie, pastilles (favori, à lire, hors ligne) et titre. */
+/** Case de la grille : pastille En cours/Finie en haut à gauche, ratio possédés/parus en bas à droite, titre et volumes dessous. */
 @Composable
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 private fun SeriesCell(s: SeriesSummary, cover: String?, selected: Boolean, offline: Int, onLongClick: () -> Unit, onClick: () -> Unit) {
     val cs = MaterialTheme.colorScheme
+    val white = androidx.compose.ui.graphics.Color.White
+    val rawStatus = (s.bedethequeStatus ?: "").lowercase()
+    val statusBadge: Pair<String, androidx.compose.ui.graphics.Color>? = when {
+        "en cours" in rawStatus -> "En cours" to androidx.compose.ui.graphics.Color(0xEED94444)
+        "pause" in rawStatus -> "En pause" to androidx.compose.ui.graphics.Color(0xEED97706)
+        "abandon" in rawStatus -> "Abandonnée" to androidx.compose.ui.graphics.Color(0xEE64748B)
+        "fini" in rawStatus || "termin" in rawStatus || s.manualComplete -> "Finie" to androidx.compose.ui.graphics.Color(0xEE16A37A)
+        s.isOneshot -> "One-shot" to androidx.compose.ui.graphics.Color(0xEE16A37A)
+        else -> null
+    }
+    val ownedForRatio = if (s.ownedTomes > 0) s.ownedTomes else s.volumeCount
+    val ratioText = when {
+        s.totalKnown != null && s.totalKnown > 0 -> "$ownedForRatio / ${s.totalKnown}"
+        s.isOneshot -> "${if (s.volumeCount > 0) 1 else 0} / 1"
+        else -> "${s.volumeCount}"
+    }
+    val allRead = s.readTotal > 0 && s.readCount >= s.readTotal
+
     Column(
         Modifier.clip(RoundedCornerShape(10.dp)).combinedClickable(onClick = onClick, onLongClick = onLongClick),
         verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -448,31 +466,56 @@ private fun SeriesCell(s: SeriesSummary, cover: String?, selected: Boolean, offl
         androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {
             Cover(
                 cover, maxWidth,
-                Modifier.shadow(3.dp, RoundedCornerShape(8.dp)).clip(RoundedCornerShape(8.dp))
-                    .then(if (selected) Modifier.border(3.dp, cs.primary, RoundedCornerShape(8.dp)) else Modifier),
+                Modifier.shadow(3.dp, RoundedCornerShape(10.dp)).clip(RoundedCornerShape(10.dp))
+                    .then(if (selected) Modifier.border(3.dp, cs.primary, RoundedCornerShape(10.dp)) else Modifier),
             )
+            if (selected) {
+                Icon(
+                    Icons.Filled.CheckCircle, contentDescription = "Sélectionnée", tint = cs.primary,
+                    modifier = Modifier.align(Alignment.TopStart).padding(6.dp).size(24.dp).background(cs.surface, androidx.compose.foundation.shape.CircleShape),
+                )
+            } else if (statusBadge != null) {
+                Row(
+                    Modifier.align(Alignment.TopStart).padding(6.dp)
+                        .background(statusBadge.second, androidx.compose.foundation.shape.CircleShape)
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Box(Modifier.size(5.dp).background(white, androidx.compose.foundation.shape.CircleShape))
+                    Text(statusBadge.first, color = white, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                }
+            }
             if (s.isFavorite || s.toReadLater || offline > 0) Row(
                 Modifier.align(Alignment.TopEnd).padding(5.dp)
                     .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
                     .padding(horizontal = 4.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                val white = androidx.compose.ui.graphics.Color.White
                 if (s.isFavorite) Icon(Icons.Filled.Star, contentDescription = "Favori", tint = white, modifier = Modifier.size(13.dp))
                 if (s.toReadLater) Icon(Icons.Filled.Bookmark, contentDescription = "À lire plus tard", tint = white, modifier = Modifier.size(13.dp))
                 if (offline > 0) Icon(Icons.Outlined.OfflinePin, contentDescription = "$offline album(s) hors ligne", tint = white, modifier = Modifier.size(13.dp))
             }
-            ReadProgressBar(s, Modifier.align(Alignment.BottomCenter).clip(RoundedCornerShape(bottomStart = 8.dp, bottomEnd = 8.dp)))
-            if (selected) Icon(
-                Icons.Filled.CheckCircle, contentDescription = "Sélectionnée", tint = cs.primary,
-                modifier = Modifier.align(Alignment.TopStart).padding(5.dp).size(24.dp).background(cs.surface, androidx.compose.foundation.shape.CircleShape),
-            )
+            Box(
+                Modifier.align(Alignment.BottomEnd).padding(6.dp)
+                    .background(
+                        if (allRead) androidx.compose.ui.graphics.Color(0xE62563EB) else androidx.compose.ui.graphics.Color(0xD60F121A),
+                        RoundedCornerShape(6.dp),
+                    )
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    if (allRead) "✓ $ratioText" else ratioText,
+                    color = white, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1,
+                )
+            }
+            ReadProgressBar(s, Modifier.align(Alignment.BottomCenter).clip(RoundedCornerShape(bottomStart = 10.dp, bottomEnd = 10.dp)))
         }
         Spacer(Modifier.height(4.dp))
-        Text(s.title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis,
+        Text(s.title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis,
             lineHeight = 16.sp, modifier = Modifier.padding(horizontal = 2.dp))
-        val count = if (s.isOneshot) "One-shot" else s.totalKnown?.let { "${s.ownedTomes}/$it tomes" } ?: "${s.ownedTomes} tome(s)"
-        Text(count, style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant, maxLines = 1, modifier = Modifier.padding(start = 2.dp, end = 2.dp, bottom = 4.dp))
+        val volLabel = "${s.volumeCount} ${if (s.volumeCount > 1) "volumes" else "volume"}"
+        Text(volLabel, style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant, maxLines = 1, modifier = Modifier.padding(start = 2.dp, end = 2.dp, bottom = 4.dp))
     }
 }
 

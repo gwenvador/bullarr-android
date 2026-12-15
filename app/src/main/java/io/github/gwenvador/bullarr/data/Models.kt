@@ -197,6 +197,9 @@ data class SeriesSummary(
     /** Recherche par nom (titre, auteur, univers) et par tags, séparément. */
     val nameKey: String = "",
     val tagsKey: String = "",
+    /** Statut Bédéthèque (En cours / Série finie / En pause...) et forçage complète. */
+    val bedethequeStatus: String? = null,
+    val manualComplete: Boolean = false,
 )
 
 /** Anciens (Europe, USA, Asie) et nouveaux (Franco-Belge, Comics, Manga) libellés d'origine de Bédéthèque → un seul jeu. */
@@ -249,6 +252,8 @@ fun parseSeriesList(a: JSONArray): List<SeriesSummary> = a.objects().map {
         readCount = it.int("komga_read_count") ?: 0,
         readingCount = it.int("komga_reading_count") ?: 0,
         readUnits = if (it.has("komga_read_units")) it.optDouble("komga_read_units", 0.0) else (it.int("komga_read_count") ?: 0).toDouble(),
+        bedethequeStatus = it.str("bedetheque_status"),
+        manualComplete = it.bool("manual_complete_override") == true,
     )
 }
 

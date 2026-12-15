@@ -1,5 +1,6 @@
 package io.github.gwenvador.bullarr.ui
 
+import androidx.compose.ui.draw.alpha
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -93,7 +94,8 @@ import androidx.compose.material3.OutlinedTextField
 import io.github.gwenvador.bullarr.data.SeriesSummary
 import io.github.gwenvador.bullarr.data.parseLibraries
 import io.github.gwenvador.bullarr.data.parseSeriesList
-import io.github.gwenvador.bullarr.data.setNewsSeries
+import io.github.gwenvador.bullarr.data.matchNewsItems
+import io.github.gwenvador.bullarr.data.objects
 import androidx.compose.material3.TextButton
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.foundation.layout.width
@@ -128,6 +130,13 @@ fun NewsScreen(vm: AppViewModel, onOpenSeries: (Int, String) -> Unit) {
     var hasMoreEbdz by remember { mutableStateOf(false) }
     var loadingMore by remember { mutableStateOf(false) }
 
+    // Origines des fiches Bédéthèque jointes par le serveur à chaque flux (champ racine « origins »,
+    // même contenu que /api/bedetheque/origins) : genre et tags affichés dès la réponse.
+    val inlineOrigins = remember { mutableStateMapOf<String, org.json.JSONObject>() }
+    fun keepOrigins(o: org.json.JSONObject) = o.also {
+        it.optJSONObject("origins")?.let { m -> m.keys().forEach { k -> m.optJSONObject(k)?.let { e -> inlineOrigins[k] = e } } }
+    }
+
     suspend fun load(type: NewsType, refresh: Boolean, limit: Int? = NEWS_INITIAL_LIMIT, olderThanDays: Int? = null) {
         errors.remove(type)
         val window = buildMap {
@@ -139,14 +148,14 @@ fun NewsScreen(vm: AppViewModel, onOpenSeries: (Int, String) -> Unit) {
             val loaded = when (type) {
                 NewsType.RSS -> {
                     if (olderThanDays != null) return
-                    val o = api.getObject("api/ebdz/rss/latest", if (refresh) mapOf("limit" to "${limit ?: NEWS_INITIAL_LIMIT}", "refresh" to "1") else mapOf("limit" to "${limit ?: NEWS_INITIAL_LIMIT}"))
+                    val o = keepOrigins(api.getObject("api/ebdz/rss/latest", if (refresh) mapOf("limit" to "${limit ?: NEWS_INITIAL_LIMIT}", "refresh" to "1") else mapOf("limit" to "${limit ?: NEWS_INITIAL_LIMIT}")))
                     val (items, errs) = parseRss(o)
                     rssNote = errs.takeIf { it.isNotEmpty() }?.joinToString("\n", prefix = "Flux RSS en erreur :\n")
                     rssRefreshing = o.bool("refreshing") == true
                     items
                 }
-                NewsType.TELEGRAM -> parseTelegram(api.getObject("api/telegram-channels/latest", window))
-                NewsType.EBDZ -> api.getObject("api/ebdz/latest", window).let { o ->
+                NewsType.TELEGRAM -> parseTelegram(keepOrigins(api.getObject("api/telegram-channels/latest", window)))
+                NewsType.EBDZ -> keepOrigins(api.getObject("api/ebdz/latest", window)).let { o ->
                     hasMoreEbdz = o.bool("has_more") == true
                     parseEbdz(o)
                 }
@@ -201,18 +210,18 @@ fun NewsScreen(vm: AppViewModel, onOpenSeries: (Int, String) -> Unit) {
         }
     }
     LaunchedEffect(api) { if (feeds.isEmpty()) loadAll(refresh = false) }
-    // Un album, ou tous les albums d'un groupe (crayon de l'en-tête) : la série choisie s'applique à chacun.
+    // Un album, ou tous les albums d'un groupe (crayon de l'en-tête) : endpoint unique POST /api/nouveautes/match.
     suspend fun applySeries(entries: List<NewsItem>, seriesId: Int) {
-        val threads = mutableSetOf<String>()
-        entries.forEach { e ->
-            if (e.type == NewsType.EBDZ && !threads.add(e.raw.str("thread_id") ?: "")) return@forEach
-            setNewsSeries(api, e, seriesId)
-        }
+        matchNewsItems(api, entries, seriesId = seriesId)
     }
+    var nameOnlyFor by remember { mutableStateOf<List<NewsItem>?>(null) }
     groupMenu?.let { members -> NewsGroupActions(vm, members, onDismiss = { groupMenu = null }, onPickSeries = { pickFor = members }, onOpenSeries = onOpenSeries) }
     fun attached(entries: List<NewsItem>) = if (entries.size > 1) " à ${entries.size} albums" else ""
     pickFor?.let { entries ->
-        NewsSeriesPicker(vm, entries.first(), count = entries.size, onDismiss = { pickFor = null }, onAddNew = {
+        NewsSeriesPicker(vm, entries.first(), count = entries.size, onDismiss = { pickFor = null }, onNameOnly = {
+            nameOnlyFor = entries
+            pickFor = null
+        }, onAddNew = {
             addingFor = entries
             pickFor = null
         }, onPick = { series ->
@@ -221,6 +230,14 @@ fun NewsScreen(vm: AppViewModel, onOpenSeries: (Int, String) -> Unit) {
                 applySeries(entries, series.id)
             }
         })
+    }
+    nameOnlyFor?.let { entries ->
+        NewsNameOnlyDialog(vm, initialQuery = entries.first().seriesTitle, fullFilename = entries.first().rawHint, onDismiss = { nameOnlyFor = null }) { title, url ->
+            nameOnlyFor = null
+            launchAction(scope, context, "Nom « $title » associé${attached(entries)}", then = { scope.launch { loadAll(refresh = false) } }) {
+                matchNewsItems(api, entries, title = title, bedethequeUrl = url)
+            }
+        }
     }
     addingFor?.let { entries ->
         SeriesAddDialog(vm, onDismiss = { addingFor = null }, initialQuery = entries.first().seriesTitle, onAdded = { sid, title ->
@@ -259,7 +276,18 @@ fun NewsScreen(vm: AppViewModel, onOpenSeries: (Int, String) -> Unit) {
         // serveur ne peut pas encore lire (limite Bédéthèque atteinte) ne bloque plus les suivants,
         // dont le serveur a souvent déjà la réponse en base.
         // Genre connu mais sans tags : redemandé aussi, le serveur a pu lire la fiche depuis.
-        var missing = wantedUrls.filter { it !in genres || it !in metas }
+        // Origines jointes au flux : appliquées tout de suite ; seules les adresses absentes (ou dont
+        // les tags sont encore en lecture) sont demandées à /api/bedetheque/origins.
+        wantedUrls.forEach { url ->
+            val entry = inlineOrigins[url] ?: return@forEach
+            genres[url] = entry.str("kind")
+            bdtMetaTags(entry.optJSONObject("meta")).takeIf { it.isNotEmpty() }?.let { metas[url] = it }
+        }
+        if (wantedUrls.any { it in inlineOrigins }) originStore.save(genres, metas)
+        var missing = wantedUrls.filter { url ->
+            val inline = inlineOrigins[url]
+            if (inline != null) inline.optBoolean("meta_pending") && url !in metas else url !in genres || url !in metas
+        }
         // Fiches dont le serveur n'a pas encore lu les tags (meta_pending) : redemandées aux tours suivants.
         val metaPending = HashSet<String>()
         var rounds = 0
@@ -438,7 +466,7 @@ fun NewsScreen(vm: AppViewModel, onOpenSeries: (Int, String) -> Unit) {
 /** Choix ou changement de la série d'une entrée : toutes les bibliothèques, recherche par titre. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun NewsSeriesPicker(vm: AppViewModel, item: NewsItem, count: Int = 1, onPick: (SeriesSummary) -> Unit, onAddNew: () -> Unit, onDismiss: () -> Unit) {
+private fun NewsSeriesPicker(vm: AppViewModel, item: NewsItem, count: Int = 1, onPick: (SeriesSummary) -> Unit, onNameOnly: () -> Unit, onAddNew: () -> Unit, onDismiss: () -> Unit) {
     val api = vm.api
     var all by remember { mutableStateOf<List<SeriesSummary>?>(null) }
     var failed by remember { mutableStateOf<String?>(null) }
@@ -456,9 +484,10 @@ private fun NewsSeriesPicker(vm: AppViewModel, item: NewsItem, count: Int = 1, o
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (count > 1) {
-                Text(item.seriesTitle, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(item.seriesTitle, style = MaterialTheme.typography.titleMedium)
+                Text(item.rawHint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text("La série choisie s'applique aux $count albums du groupe.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            } else Text(item.subtitle ?: item.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            } else Text(item.rawHint, style = MaterialTheme.typography.titleMedium)
             item.seriesId?.let {
                 Text("Rattachée actuellement à : ${item.seriesTitle}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -469,6 +498,11 @@ private fun NewsSeriesPicker(vm: AppViewModel, item: NewsItem, count: Int = 1, o
             failed?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             val list = all
             if (list == null && failed == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+            TextButton(onClick = onNameOnly, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Associer un nom / Bédéthèque (sans créer)")
+            }
             TextButton(onClick = onAddNew, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
@@ -481,6 +515,83 @@ private fun NewsSeriesPicker(vm: AppViewModel, item: NewsItem, count: Int = 1, o
                         supportingContent = { s.author?.let { Text(it, maxLines = 1, overflow = TextOverflow.Ellipsis) } },
                         trailingContent = { if (s.id == item.seriesId) Icon(Icons.Outlined.Check, contentDescription = "Série actuelle") },
                         modifier = Modifier.clickable { onPick(s) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun NewsNameOnlyDialog(
+    vm: AppViewModel,
+    initialQuery: String,
+    fullFilename: String = "",
+    onDismiss: () -> Unit,
+    onConfirm: (title: String, bedethequeUrl: String) -> Unit,
+) {
+    val api = vm.api ?: return
+    val scope = rememberCoroutineScope()
+    var name by rememberSaveable { mutableStateOf(initialQuery) }
+    var pickedUrl by rememberSaveable { mutableStateOf("") }
+    var searching by remember { mutableStateOf(false) }
+    var results by remember { mutableStateOf<List<org.json.JSONObject>>(emptyList()) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Associer un nom (sans créer la série)", style = MaterialTheme.typography.titleMedium)
+            if (fullFilename.isNotBlank()) {
+                Text(fullFilename, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it; pickedUrl = "" },
+                label = { Text("Nom de la série") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(
+                    enabled = name.isNotBlank() && !searching,
+                    onClick = {
+                        searching = true; error = null
+                        scope.launch {
+                            try {
+                                val res = api.getObject("api/bedetheque/search", mapOf("q" to name.trim()))
+                                results = res.optJSONArray("results").objects()
+                                if (results.isEmpty()) error = "Aucune fiche Bédéthèque trouvée"
+                            } catch (e: Exception) {
+                                error = e.readable()
+                            } finally {
+                                searching = false
+                            }
+                        }
+                    },
+                ) { Text(if (searching) "Recherche…" else "Chercher sur Bédéthèque") }
+                Spacer(Modifier.weight(1f))
+                TextButton(enabled = name.isNotBlank(), onClick = { onConfirm(name.trim(), pickedUrl) }) {
+                    Text("Valider")
+                }
+            }
+            if (pickedUrl.isNotBlank()) {
+                Text("Fiche Bédéthèque sélectionnée", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+            }
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            if (searching) LinearProgressIndicator(Modifier.fillMaxWidth())
+            LazyColumn(Modifier.heightIn(max = 320.dp)) {
+                items(results.take(40)) { r ->
+                    val rTitle = r.str("title") ?: ""
+                    val rUrl = r.str("url") ?: ""
+                    ListItem(
+                        headlineContent = { Text(rTitle, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                        supportingContent = { r.str("origin")?.let { Text(it, maxLines = 1) } },
+                        trailingContent = { if (pickedUrl == rUrl && rUrl.isNotBlank()) Icon(Icons.Outlined.Check, contentDescription = null) },
+                        modifier = Modifier.clickable {
+                            name = rTitle
+                            pickedUrl = rUrl
+                        },
                     )
                 }
             }
@@ -501,7 +612,8 @@ private fun NewsRow(
 
     Row(
         // Appui : ouvre la source ; appui long : actions de l'album (même fenêtre qu'un groupe).
-        Modifier.fillMaxWidth().combinedClickable(
+        // Album déjà possédé : atténué (comme sur le site), il reste lisible et utilisable.
+        Modifier.fillMaxWidth().alpha(if (item.owned) 0.45f else 1f).combinedClickable(
             onClick = { item.link?.let { runCatching { uri.openUri(it) } } },
             onLongClick = { onActions(item) }, onLongClickLabel = "Actions de l'album",
         )
@@ -660,7 +772,8 @@ private fun NewsGroupRow(first: NewsItem, count: Int, ownedCount: Int, showType:
     val cs = MaterialTheme.colorScheme
     Row(
         // Appui : déplier ; appui long : actions du groupe (tout importer, série, fiche…).
-        Modifier.fillMaxWidth().combinedClickable(onClick = onToggle, onLongClick = onPickSeries, onLongClickLabel = "Actions des $count albums")
+        // Tous les albums du groupe possédés : groupe atténué.
+        Modifier.fillMaxWidth().alpha(if (count > 0 && ownedCount == count) 0.45f else 1f).combinedClickable(onClick = onToggle, onLongClick = onPickSeries, onLongClickLabel = "Actions des $count albums")
             .padding(start = 16.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -674,8 +787,8 @@ private fun NewsGroupRow(first: NewsItem, count: Int, ownedCount: Int, showType:
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Tag("$count albums", cs.secondaryContainer, cs.onSecondaryContainer)
                 // Possession visible sans déplier le groupe.
-                if (ownedCount == count) Tag("Tous possédés", cs.primaryContainer, cs.onPrimaryContainer)
-                else if (ownedCount > 0) Tag("$ownedCount possédés", cs.primaryContainer, cs.onPrimaryContainer)
+                if (ownedCount == count) Tag("✓ Possédés", cs.primaryContainer, cs.onPrimaryContainer)
+                else if (ownedCount > 0) Tag("✓ $ownedCount/$count possédés", cs.primaryContainer, cs.onPrimaryContainer)
                 SourceLine(first, showType, hideDate = false, withSize = false)
             }
         }
