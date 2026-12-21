@@ -29,6 +29,8 @@ import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.DownloadDone
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.Block
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.CollectionsBookmark
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -107,9 +109,8 @@ private val TABS = listOf("Tout") + NewsType.entries.map { it.label }
 fun NewsScreen(vm: AppViewModel, onOpenSeries: (Int, String) -> Unit) {
     val api = vm.api ?: return
     var tab by rememberSaveable { mutableIntStateOf(0) }
-    val feeds = remember { mutableStateMapOf<NewsType, List<NewsItem>>() }
+    val feeds = vm.newsFeeds
     val errors = remember { mutableStateMapOf<NewsType, String>() }
-    var rssNote by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
     var rssRefreshing by remember { mutableStateOf(false) }
     var rssPass by remember { mutableIntStateOf(0) }
@@ -125,46 +126,48 @@ fun NewsScreen(vm: AppViewModel, onOpenSeries: (Int, String) -> Unit) {
     // Mêmes réglages que la page web : premier lot des 100 entrées les plus récentes par source,
     // « Charger plus » récupère toute la fenêtre de 60 jours, puis « Charger une période plus
     // ancienne » ajoute 60 jours de plus (EBDZ et Telegram ; le RSS n'a pas d'historique).
-    var daysWindow by rememberSaveable { mutableIntStateOf(NEWS_DAYS) }
-    var fullWindow by remember { mutableStateOf(false) }
-    var hasMoreEbdz by remember { mutableStateOf(false) }
     var loadingMore by remember { mutableStateOf(false) }
 
     // Origines des fiches Bédéthèque jointes par le serveur à chaque flux (champ racine « origins »,
     // même contenu que /api/bedetheque/origins) : genre et tags affichés dès la réponse.
-    val inlineOrigins = remember { mutableStateMapOf<String, org.json.JSONObject>() }
+    val inlineOrigins = vm.newsInlineOrigins
     fun keepOrigins(o: org.json.JSONObject) = o.also {
         it.optJSONObject("origins")?.let { m -> m.keys().forEach { k -> m.optJSONObject(k)?.let { e -> inlineOrigins[k] = e } } }
     }
 
-    suspend fun load(type: NewsType, refresh: Boolean, limit: Int? = NEWS_INITIAL_LIMIT, olderThanDays: Int? = null) {
+    suspend fun fetchType(type: NewsType, refresh: Boolean, limit: Int? = NEWS_INITIAL_LIMIT, olderThanDays: Int? = null): List<NewsItem>? {
         errors.remove(type)
         val window = buildMap {
-            put("days", daysWindow.toString())
+            put("days", vm.newsDaysWindow.toString())
             limit?.let { put("limit", it.toString()) }
             olderThanDays?.let { put("older_than_days", it.toString()) }
         }
-        try {
+        return try {
             val loaded = when (type) {
                 NewsType.RSS -> {
-                    if (olderThanDays != null) return
+                    if (olderThanDays != null) return null
                     val o = keepOrigins(api.getObject("api/ebdz/rss/latest", if (refresh) mapOf("limit" to "${limit ?: NEWS_INITIAL_LIMIT}", "refresh" to "1") else mapOf("limit" to "${limit ?: NEWS_INITIAL_LIMIT}")))
                     val (items, errs) = parseRss(o)
-                    rssNote = errs.takeIf { it.isNotEmpty() }?.joinToString("\n", prefix = "Flux RSS en erreur :\n")
+                    vm.newsRssNote = errs.takeIf { it.isNotEmpty() }?.joinToString("\n", prefix = "Flux RSS en erreur :\n")
                     rssRefreshing = o.bool("refreshing") == true
                     items
                 }
                 NewsType.TELEGRAM -> parseTelegram(keepOrigins(api.getObject("api/telegram-channels/latest", window)))
                 NewsType.EBDZ -> keepOrigins(api.getObject("api/ebdz/latest", window)).let { o ->
-                    hasMoreEbdz = o.bool("has_more") == true
+                    vm.newsHasMoreEbdz = o.bool("has_more") == true
                     parseEbdz(o)
                 }
             }
-            feeds[type] = if (olderThanDays == null) loaded
+            if (olderThanDays == null) loaded
             else (feeds[type].orEmpty() + loaded).distinctBy { listOf(it.type, it.title, it.subtitle, it.date) }
         } catch (e: Exception) {
             errors[type] = e.readable()
+            null
         }
+    }
+
+    suspend fun load(type: NewsType, refresh: Boolean, limit: Int? = NEWS_INITIAL_LIMIT, olderThanDays: Int? = null) {
+        fetchType(type, refresh, limit, olderThanDays)?.let { feeds[type] = it }
     }
 
     suspend fun loadAll(refresh: Boolean) {
@@ -177,10 +180,14 @@ fun NewsScreen(vm: AppViewModel, onOpenSeries: (Int, String) -> Unit) {
                     async { runCatching { api.postObject("api/telegram-channels/scrape", org.json.JSONObject()) } },
                 ).awaitAll()
             }
-            daysWindow = NEWS_DAYS
+            vm.newsDaysWindow = NEWS_DAYS
         }
-        fullWindow = false
-        kotlinx.coroutines.coroutineScope { NewsType.entries.map { t -> async { load(t, refresh) } }.awaitAll() }
+        vm.newsFullWindow = false
+        // Charge les 3 sources en parallèle puis applique en une fois pour éviter un affichage partiel/désordonné.
+        val results = kotlinx.coroutines.coroutineScope {
+            NewsType.entries.map { t -> async { t to fetchType(t, refresh) } }.awaitAll()
+        }
+        results.forEach { (t, list) -> if (list != null) feeds[t] = list }
         loading = false
         // Seule une actualisation demandée relit les flux ; le serveur calcule ensuite les séries.
         if (refresh) rssPass++
@@ -188,13 +195,19 @@ fun NewsScreen(vm: AppViewModel, onOpenSeries: (Int, String) -> Unit) {
 
     suspend fun loadMore() {
         loadingMore = true
-        if (!fullWindow) {
-            kotlinx.coroutines.coroutineScope { listOf(NewsType.EBDZ, NewsType.TELEGRAM).map { t -> async { load(t, false, limit = null) } }.awaitAll() }
-            fullWindow = true
+        if (!vm.newsFullWindow) {
+            val results = kotlinx.coroutines.coroutineScope {
+                listOf(NewsType.EBDZ, NewsType.TELEGRAM).map { t -> async { t to fetchType(t, false, limit = null) } }.awaitAll()
+            }
+            results.forEach { (t, list) -> if (list != null) feeds[t] = list }
+            vm.newsFullWindow = true
         } else {
-            val older = daysWindow
-            daysWindow += NEWS_DAYS
-            kotlinx.coroutines.coroutineScope { listOf(NewsType.EBDZ, NewsType.TELEGRAM).map { t -> async { load(t, false, limit = null, olderThanDays = older) } }.awaitAll() }
+            val older = vm.newsDaysWindow
+            vm.newsDaysWindow += NEWS_DAYS
+            val results = kotlinx.coroutines.coroutineScope {
+                listOf(NewsType.EBDZ, NewsType.TELEGRAM).map { t -> async { t to fetchType(t, false, limit = null, olderThanDays = older) } }.awaitAll()
+            }
+            results.forEach { (t, list) -> if (list != null) feeds[t] = list }
         }
         loadingMore = false
     }
@@ -234,7 +247,37 @@ fun NewsScreen(vm: AppViewModel, onOpenSeries: (Int, String) -> Unit) {
         updateMatchedInPlace(entries, seriesId, res.str("title") ?: fallbackTitle, res.str("bedetheque_url"))
     }
     var nameOnlyFor by remember { mutableStateOf<List<NewsItem>?>(null) }
-    groupMenu?.let { members -> NewsGroupActions(vm, members, onDismiss = { groupMenu = null }, onPickSeries = { pickFor = members }, onOpenSeries = onOpenSeries) }
+    var exclusionsPrefill by remember { mutableStateOf<String?>(null) }
+    groupMenu?.let { members ->
+        NewsGroupActions(
+            vm, members,
+            onDismiss = { groupMenu = null },
+            onPickSeries = { pickFor = members },
+            onOpenSeries = onOpenSeries,
+            onExclude = { exclusionsPrefill = members.first().seriesTitle },
+        )
+    }
+    exclusionsPrefill?.let { prefill ->
+        NewsExclusionsSheet(
+            vm = vm,
+            initialPattern = prefill,
+            onDismiss = { exclusionsPrefill = null },
+            onAdded = { pat ->
+                val norm = normalize(pat).replace(Regex("[^a-z0-9]+"), " ").trim()
+                if (norm.isNotEmpty()) {
+                    NewsType.entries.forEach { t ->
+                        val cur = feeds[t] ?: return@forEach
+                        feeds[t] = cur.filterNot { item ->
+                            val hay = normalize(listOfNotNull(item.title, item.subtitle, item.seriesTitle, item.source).joinToString(" "))
+                                .replace(Regex("[^a-z0-9]+"), " ").trim()
+                            norm in hay
+                        }
+                    }
+                }
+            },
+            onRemoved = { scope.launch { loadAll(refresh = false) } },
+        )
+    }
     fun attached(entries: List<NewsItem>) = if (entries.size > 1) " à ${entries.size} albums" else ""
     pickFor?.let { entries ->
         NewsSeriesPicker(vm, entries.first(), count = entries.size, onDismiss = { pickFor = null }, onNameOnly = {
@@ -346,7 +389,7 @@ fun NewsScreen(vm: AppViewModel, onOpenSeries: (Int, String) -> Unit) {
             .filter { genreFilter == null || it.bedethequeUrl?.let { u -> genres[u] } == genreFilter }
             .filter { ownedFilter == null || newsIsOwned(it) == ownedFilter }
             .filter { q.isEmpty() || normalize(listOfNotNull(it.title, it.subtitle, it.seriesTitle).joinToString(" ")).contains(q) }
-            .let { list -> if (tab == 0) list.sortedByDescending { it.date ?: "" } else list }
+            .sortedByDescending { it.date ?: "" }
     }
 
     // « si les mêmes albums apparaissent dans les 2 dernières heures, concatène-les » : comme le site.
@@ -412,6 +455,10 @@ fun NewsScreen(vm: AppViewModel, onOpenSeries: (Int, String) -> Unit) {
                 )
                 else Spacer(Modifier.weight(1f))
             }
+            // Mots-clés masqués / censurés dans Nouveautés (serveur + app).
+            IconButton(onClick = { exclusionsPrefill = "" }) {
+                Icon(Icons.Outlined.Block, contentDescription = "Entrées masquées", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             // Actualiser : relit les flux RSS et relance les scrapes EBDZ / Telegram (comme le bouton du site).
             IconButton(onClick = { if (!loading) scope.launch { loadAll(refresh = true) } }) {
                 if (loading && feeds.isNotEmpty()) androidx.compose.material3.CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
@@ -434,7 +481,7 @@ fun NewsScreen(vm: AppViewModel, onOpenSeries: (Int, String) -> Unit) {
                 shownTypes.forEach { t ->
                     errors[t]?.let { msg -> item(key = "err-$t") { ErrorCard("${t.label} : $msg", Modifier.padding(16.dp), onRetry = { scope.launch { load(t, false) } }) } }
                 }
-                if (NewsType.RSS in shownTypes) rssNote?.let { item(key = "rss-note") { ErrorCard(it, Modifier.padding(16.dp)) } }
+                if (NewsType.RSS in shownTypes) vm.newsRssNote?.let { item(key = "rss-note") { ErrorCard(it, Modifier.padding(16.dp)) } }
                 if (!loading && items.isEmpty() && shownTypes.none { errors[it] != null }) {
                     item { EmptyState("Rien de neuf", "Aucune entrée récente.") }
                 }
@@ -469,12 +516,12 @@ fun NewsScreen(vm: AppViewModel, onOpenSeries: (Int, String) -> Unit) {
                         }
                     }
                 }
-                val moreAvailable = !fullWindow || (hasMoreEbdz && shownTypes != listOf(NewsType.RSS))
+                val moreAvailable = !vm.newsFullWindow || (vm.newsHasMoreEbdz && shownTypes != listOf(NewsType.RSS))
                 if (feeds.isNotEmpty() && !loading && moreAvailable && shownTypes != listOf(NewsType.RSS)) item(key = "load-more") {
                     Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
                         if (loadingMore) androidx.compose.material3.CircularProgressIndicator(Modifier.size(24.dp))
                         else androidx.compose.material3.OutlinedButton(onClick = { scope.launch { loadMore() } }) {
-                            Text(if (!fullWindow) "Charger plus" else "Charger une période plus ancienne")
+                            Text(if (!vm.newsFullWindow) "Charger plus" else "Charger une période plus ancienne")
                         }
                     }
                 }
@@ -895,7 +942,7 @@ internal fun shortNewsDate(d: String): String {
 /** Actions d'un groupe d'albums (appui long sur son en-tête), comme l'en-tête de groupe du site. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun NewsGroupActions(vm: AppViewModel, members: List<NewsItem>, onDismiss: () -> Unit, onPickSeries: () -> Unit, onOpenSeries: (Int, String) -> Unit) {
+private fun NewsGroupActions(vm: AppViewModel, members: List<NewsItem>, onDismiss: () -> Unit, onPickSeries: () -> Unit, onOpenSeries: (Int, String) -> Unit, onExclude: () -> Unit = {}) {
     val uri = LocalUriHandler.current
     val dl = vm.downloads
     val first = members.first()
@@ -952,6 +999,97 @@ private fun NewsGroupActions(vm: AppViewModel, members: List<NewsItem>, onDismis
                 vm.search.volume = ""
                 vm.search.search()
                 vm.goToSearch()
+            }
+            Entry(Icons.Outlined.Block, "Masquer de Nouveautés", "Filtre les entrées contenant ce nom") { onExclude() }
+        }
+    }
+}
+
+/** Gestion des mots-clés masqués dans Nouveautés (GET/POST/DELETE /api/nouveautes/exclusions). */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun NewsExclusionsSheet(
+    vm: AppViewModel,
+    initialPattern: String,
+    onDismiss: () -> Unit,
+    onAdded: (String) -> Unit,
+    onRemoved: () -> Unit,
+) {
+    val api = vm.api ?: return
+    val scope = rememberCoroutineScope()
+    var input by rememberSaveable { mutableStateOf(initialPattern) }
+    var list by remember { mutableStateOf<List<Pair<Int, String>>>(emptyList()) }
+    var loading by remember { mutableStateOf(true) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun parseExcl(o: org.json.JSONObject): List<Pair<Int, String>> =
+        o.optJSONArray("exclusions").objects().mapNotNull { e ->
+            val id = e.optInt("id", -1).takeIf { it > 0 } ?: return@mapNotNull null
+            val pat = e.str("pattern") ?: return@mapNotNull null
+            id to pat
+        }
+
+    LaunchedEffect(api) {
+        loading = true; error = null
+        try { list = parseExcl(api.getObject("api/nouveautes/exclusions")) }
+        catch (e: Exception) { error = e.readable() }
+        finally { loading = false }
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Entrées masquées (Nouveautés)", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Toute entrée contenant un de ces mots-clés (sans tenir compte des accents ni de la casse) est masquée sur le web et l'app.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = input, onValueChange = { input = it },
+                    label = { Text("Ex. journaux quebec") },
+                    singleLine = true, modifier = Modifier.weight(1f),
+                )
+                androidx.compose.material3.Button(
+                    enabled = input.isNotBlank() && !busy,
+                    onClick = {
+                        val pat = input.trim()
+                        busy = true; error = null
+                        scope.launch {
+                            try {
+                                list = parseExcl(api.postObject("api/nouveautes/exclusions", org.json.JSONObject().put("pattern", pat)))
+                                input = ""
+                                onAdded(pat)
+                            } catch (e: Exception) {
+                                error = e.readable()
+                            } finally { busy = false }
+                        }
+                    },
+                ) { Text("Masquer") }
+            }
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            else if (list.isEmpty()) Text("Aucun mot-clé masqué.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            else LazyColumn(Modifier.heightIn(max = 280.dp)) {
+                items(list, key = { it.first }) { (id, pat) ->
+                    ListItem(
+                        headlineContent = { Text(pat, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                        trailingContent = {
+                            IconButton(enabled = !busy, onClick = {
+                                busy = true; error = null
+                                scope.launch {
+                                    try {
+                                        list = parseExcl(api.deleteObject("api/nouveautes/exclusions/$id"))
+                                        onRemoved()
+                                    } catch (e: Exception) {
+                                        error = e.readable()
+                                    } finally { busy = false }
+                                }
+                            }) { Icon(Icons.Outlined.Close, contentDescription = "Retirer") }
+                        },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
             }
         }
     }

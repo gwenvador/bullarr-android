@@ -115,7 +115,7 @@ fun parseTelegram(o: JSONObject): List<NewsItem> = o.optJSONArray("files").objec
         title = filename,
         subtitle = listOfNotNull(f.str("bedetheque_title") ?: f.str("series_title") ?: f.str("parsed_title"), vol)
             .joinToString(" · ").ifBlank { null },
-        date = f.str("message_date")?.take(16),
+        date = localDate(f.str("message_date")),
         source = f.str("channel_title") ?: f.str("channel"),
         sizeBytes = f.long("file_size"),
         inLibrary = f.bool("already_in_library") == true,
@@ -175,7 +175,7 @@ suspend fun setNewsSeries(api: BullarrApi, item: NewsItem, seriesId: Int) {
 }
 
 fun parseEbdz(o: JSONObject): List<NewsItem> = o.optJSONArray("sessions").objects().flatMap { s ->
-    val date = s.str("scraped_at")?.take(16)
+    val date = localDate(s.str("scraped_at"))
     s.optJSONArray("results").objects().map { r ->
         val links = r.optJSONArray("links").objects()
         val seriesId = r.int("matched_series_id")

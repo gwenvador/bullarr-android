@@ -139,8 +139,11 @@ import io.github.gwenvador.bullarr.data.str
 @Composable
 fun SeriesScreen(vm: AppViewModel, summary: SeriesSummary, onBack: () -> Unit, onSearch: (SearchContext) -> Unit) {
     val api = vm.api ?: return
-    // Fiche déjà vue : affichée aussitôt depuis le cache mémoire, puis rafraîchie.
-    var detail by remember(summary.id) { mutableStateOf<SeriesDetail?>(vm.seriesDetailCache[summary.id]) }
+    val offlineMode = vm.offlineMode
+    // Fiche déjà vue (mémoire ou disque) : affichée aussitôt, même hors ligne ou sur réseau instable.
+    var detail by remember(summary.id) {
+        mutableStateOf<SeriesDetail?>(vm.readSeriesDetailCache(summary.id) ?: if (offlineMode) vm.fallbackOfflineDetail(summary) else null)
+    }
     var error by remember(summary.id) { mutableStateOf<String?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
     var shown by remember { mutableStateOf<VolumeRow?>(null) }
@@ -182,10 +185,21 @@ fun SeriesScreen(vm: AppViewModel, summary: SeriesSummary, onBack: () -> Unit, o
         ItemActions.setSeriesReadingLists(api, summary.id, toReadLater, isFavorite)
         vm.updateSeriesRow(summary.id) { row -> row.copy(toReadLater = toReadLater ?: row.toReadLater, isFavorite = isFavorite ?: row.isFavorite) }
     }
-    // Lu / non lu : même logique que le lecteur (avancement local, compte Komga relié ou Komga du serveur).
-    fun setVolumeRead(v: VolumeRow, read: Boolean) = launchAction(scope, context, if (read) "${v.label} marqué comme lu" else "${v.label} marqué comme non lu", then = { vm.progressVersion++ }, running = "Mise à jour de la lecture") {
-        val res = api.postObject("api/volumes/${v.id}/read-status", JSONObject().put("read", read))
-        if (!res.optBoolean("success", true)) throw io.github.gwenvador.bullarr.data.ApiException(res.str("error") ?: "Impossible de changer l'état de lecture")
+    // Lu / non lu : hors ligne, enregistré localement puis synchronisé au retour du réseau.
+    fun setVolumeRead(v: VolumeRow, read: Boolean) {
+        if (vm.offlineMode) {
+            if (read) vm.reads.markRead(v.id) else vm.reads.markUnread(v.id)
+            vm.reads.markDirty(v.id)
+            vm.progressVersion++
+            android.widget.Toast.makeText(context, if (read) "${v.label} marqué comme lu" else "${v.label} marqué comme non lu", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        launchAction(scope, context, if (read) "${v.label} marqué comme lu" else "${v.label} marqué comme non lu", then = { vm.progressVersion++ }, running = "Mise à jour de la lecture") {
+            val res = api.postObject("api/volumes/${v.id}/read-status", JSONObject().put("read", read))
+            if (!res.optBoolean("success", true)) throw io.github.gwenvador.bullarr.data.ApiException(res.str("error") ?: "Impossible de changer l'état de lecture")
+            if (read) vm.reads.markRead(v.id) else vm.reads.markUnread(v.id)
+            vm.reads.clearDirty(v.id)
+        }
     }
     fun setSeriesRead(read: Boolean) {
         val msg = if (read) "Série marquée comme lue" else "Série marquée comme non lue"
@@ -201,7 +215,7 @@ fun SeriesScreen(vm: AppViewModel, summary: SeriesSummary, onBack: () -> Unit, o
     var refreshing by remember { mutableStateOf(false) }
     // Upscaling / réduction sur le serveur (menus du tome et de la série, comme les molettes du site).
     var upscaleLimits by remember { mutableStateOf(UpscaleLimits()) }
-    LaunchedEffect(api) { upscaleLimits = UpscaleLimits.load(api) }
+    LaunchedEffect(vm.onlineApi) { vm.onlineApi?.let { upscaleLimits = UpscaleLimits.load(it) } }
     var upscaleAsk by remember { mutableStateOf<List<VolumeRow>?>(null) }
     var moving by remember { mutableStateOf(false) }
     var downscaleAsk by remember { mutableStateOf<List<VolumeRow>?>(null) }
@@ -231,8 +245,8 @@ fun SeriesScreen(vm: AppViewModel, summary: SeriesSummary, onBack: () -> Unit, o
     var autoAcquireRunning by remember(summary.id) { mutableStateOf(false) }
     var autoAcquireSummary by remember(summary.id) { mutableStateOf<String?>(null) }
     var autoAcquireTrigger by remember(summary.id) { mutableIntStateOf(0) }
-    LaunchedEffect(summary.id, autoAcquireTrigger, vm.isReader) {
-        if (vm.isReader) return@LaunchedEffect
+    LaunchedEffect(summary.id, autoAcquireTrigger, vm.isReader, offlineMode) {
+        if (vm.isReader || offlineMode) return@LaunchedEffect
         var sawRunning = false
         val startedAt = System.currentTimeMillis()
         while (true) {
@@ -257,13 +271,37 @@ fun SeriesScreen(vm: AppViewModel, summary: SeriesSummary, onBack: () -> Unit, o
     }
     // Avancement Komga de chaque tome (comme le site), relu à chaque rechargement et en sortant du lecteur.
     var komga by remember(summary.id) { mutableStateOf<Map<Int, io.github.gwenvador.bullarr.data.KomgaVolumeProgress>>(emptyMap()) }
-    LaunchedEffect(summary.id, attempt) {
+    LaunchedEffect(summary.id, attempt, offlineMode) {
         error = null
-        try { detail = parseSeriesDetail(api.getObject("api/series/${summary.id}")).also { vm.seriesDetailCache[summary.id] = it } } catch (e: Exception) { error = e.readable() }
+        if (offlineMode) {
+            detail = vm.readSeriesDetailCache(summary.id) ?: vm.fallbackOfflineDetail(summary)
+            refreshing = false
+            return@LaunchedEffect
+        }
+        try {
+            detail = vm.saveSeriesDetail(summary.id, api.getObject("api/series/${summary.id}"))
+        } catch (e: Exception) {
+            // Réseau instable : garde le cache disque ou les albums déjà téléchargés sans bloquer la lecture.
+            if (detail == null) {
+                detail = vm.readSeriesDetailCache(summary.id)
+                    ?: if (vm.offlineFirstCoverFile(summary.id, summary.title) != null) vm.fallbackOfflineDetail(summary) else null
+            }
+            if (detail == null) error = e.readable()
+        }
         refreshing = false
     }
-    LaunchedEffect(summary.id, attempt, vm.progressVersion) {
+    LaunchedEffect(summary.id, attempt, vm.progressVersion, offlineMode) {
+        if (offlineMode) return@LaunchedEffect
         runCatching { io.github.gwenvador.bullarr.data.loadSeriesKomgaProgress(api, summary.id) }.onSuccess { komga = it }
+    }
+    fun readingOf(v: VolumeRow): io.github.gwenvador.bullarr.data.KomgaVolumeProgress? {
+        vm.progressVersion
+        if (!offlineMode) komga[v.id]?.let { return it }
+        return when (val st = vm.reads.status(v.id)) {
+            io.github.gwenvador.bullarr.data.ReadStatus.Unread -> null
+            io.github.gwenvador.bullarr.data.ReadStatus.Read -> io.github.gwenvador.bullarr.data.KomgaVolumeProgress(v.pageCount ?: 1, v.pageCount, true)
+            is io.github.gwenvador.bullarr.data.ReadStatus.InProgress -> io.github.gwenvador.bullarr.data.KomgaVolumeProgress(st.page + 1, v.pageCount, false)
+        }
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -271,7 +309,7 @@ fun SeriesScreen(vm: AppViewModel, summary: SeriesSummary, onBack: () -> Unit, o
             title = {
                 Text(
                     summary.title, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.clickable { seriesMenu = true },
+                    modifier = if (offlineMode) Modifier else Modifier.clickable { seriesMenu = true },
                 )
             },
             navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Retour") } },
@@ -279,12 +317,15 @@ fun SeriesScreen(vm: AppViewModel, summary: SeriesSummary, onBack: () -> Unit, o
         )
         var dragX by remember { mutableFloatStateOf(0f) }
         val d = detail
-        LaunchedEffect(d) { if (d != null) vm.offline.adopt(d.id, d.volumes.filter { it.owned }.map { it.id to it.label }) }
+        LaunchedEffect(d, offlineMode) { if (d != null && !offlineMode) vm.offline.adopt(d.id, d.volumes.filter { it.owned }.map { it.id to it.label }) }
         if (d == null && error == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-        // Tirer la liste vers le bas recharge la fiche.
+        // Tirer la liste vers le bas recharge la fiche (ou teste la reconnexion hors ligne).
         androidx.compose.material3.pulltorefresh.PullToRefreshBox(
             isRefreshing = refreshing,
-            onRefresh = { refreshing = true; attempt++ },
+            onRefresh = {
+                if (offlineMode) scope.launch { vm.probeServer() }
+                else { refreshing = true; attempt++ }
+            },
             modifier = Modifier.fillMaxSize(),
         ) {
         LazyColumn(
@@ -351,18 +392,19 @@ fun SeriesScreen(vm: AppViewModel, summary: SeriesSummary, onBack: () -> Unit, o
                 }
             }
             if (d != null) {
-                val owned = d.volumes.count { it.covered }
+                val visibleVolumes = if (offlineMode) d.volumes.filter { vm.offline.isDownloaded(it.id) } else d.volumes
+                val owned = visibleVolumes.count { it.covered }
                 item {
                     Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         // « Albums » : tomes, intégrales, hors-séries, épisodes… réunis.
                         Text(
-                            "Albums · $owned/${d.volumes.size}",
+                            if (offlineMode) "Albums hors ligne · ${visibleVolumes.size}" else "Albums · $owned/${visibleVolumes.size}",
                             style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f),
                         )
                         IconButton(onClick = { volFilterOpen = !volFilterOpen; if (!volFilterOpen) volFilter = "" }) {
                             Icon(Icons.Outlined.Search, contentDescription = "Filtrer les albums par nom", tint = if (volFilterOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        if (!vm.isReader) Box {
+                        if (!vm.isReader && !offlineMode) Box {
                             IconButton(onClick = { searchMenu = true }) { Icon(Icons.Outlined.TravelExplore, contentDescription = "Chercher la série") }
                             androidx.compose.material3.DropdownMenu(expanded = searchMenu, onDismissRequest = { searchMenu = false }) {
                                 androidx.compose.material3.DropdownMenuItem(
@@ -389,7 +431,7 @@ fun SeriesScreen(vm: AppViewModel, summary: SeriesSummary, onBack: () -> Unit, o
                                 )
                             }
                         }
-                        VolumeOrdering(vm, d.volumes, sortKey, sortDesc, status, format,
+                        VolumeOrdering(vm, visibleVolumes, sortKey, sortDesc, status, format,
                             onSort = { k -> if (sortKey == k) sortDesc = !sortDesc else { sortKey = k; sortDesc = k == "Taille" } },
                             onStatus = { status = it }, onFormat = { format = it })
                     }
@@ -402,9 +444,9 @@ fun SeriesScreen(vm: AppViewModel, summary: SeriesSummary, onBack: () -> Unit, o
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).focusRequester(focus),
                     )
                 }
-                if (d.volumes.isEmpty()) item { EmptyState("Aucun album connu pour cette série") }
+                if (visibleVolumes.isEmpty()) item { EmptyState(if (offlineMode) "Aucun album téléchargé pour cette série" else "Aucun album connu pour cette série") }
                 val terms = normalize(volFilter).split(' ').filter { it.isNotBlank() }
-                val shownVolumes = ordered(d.volumes, vm, sortKey, sortDesc, status, format).filter { v ->
+                val shownVolumes = ordered(visibleVolumes, vm, sortKey, sortDesc, status, format).filter { v ->
                     terms.isEmpty() || normalize(listOfNotNull(v.label, v.title, v.filename).joinToString(" ")).let { k -> terms.all { it in k } }
                 }
                 if (terms.isNotEmpty() && shownVolumes.isEmpty()) item { EmptyState("Aucun album ne correspond") }
@@ -417,12 +459,16 @@ fun SeriesScreen(vm: AppViewModel, summary: SeriesSummary, onBack: () -> Unit, o
                         )
                     }
                     if (grouped.size == 1 || key !in collapsed) items(list, key = { it.id }) { v ->
+                        val localCover = vm.offline.store.pageFile(v.id, 1).takeIf { it.isFile && it.length() > 0 }
                         VolumeItem(
-                            v, vm.coverUrl(v.coverPath), onOpen = { shown = v }, onLongClick = { menu = v }, offline = vm.offline.isDownloaded(v.id), reading = komga[v.id],
+                            v, vm.coverUrl(v.coverPath), fallbackCover = localCover,
+                            onOpen = { shown = v },
+                            onLongClick = { if (offlineMode) shown = v else menu = v },
+                            offline = vm.offline.isDownloaded(v.id), reading = readingOf(v),
                             offlineIcon = if (v.owned) ({ OfflineIcon(vm, v.id, "${d.title} · ${v.label}") }) else null,
                             onRead = if (v.owned) ({ vm.reading = ReaderTarget(v.id, "${d.title} · ${v.label}") }) else null,
-                            // Lecteur : pas de recherche de téléchargement (réservée aux administrateurs).
-                            onSearch = if (vm.isReader) null else ({
+                            // Lecteur ou hors ligne : pas de recherche de téléchargement.
+                            onSearch = if (vm.isReader || offlineMode) null else ({
                                 onSearch(
                                     SearchContext(
                                         seriesId = d.id, seriesTitle = d.title, volumeId = v.id, volumeLabel = v.label,
@@ -430,7 +476,7 @@ fun SeriesScreen(vm: AppViewModel, summary: SeriesSummary, onBack: () -> Unit, o
                                     ),
                                 )
                             }),
-                            onRequest = if (vm.isReader && !v.owned) ({ requestVolume(v) }) else null,
+                            onRequest = if (vm.isReader && !v.owned && !offlineMode) ({ requestVolume(v) }) else null,
                         )
                         HorizontalDivider(Modifier.padding(start = 76.dp), color = MaterialTheme.colorScheme.outlineVariant)
                     }
@@ -557,7 +603,8 @@ fun SeriesScreen(vm: AppViewModel, summary: SeriesSummary, onBack: () -> Unit, o
         )
     }
     shown?.let { v ->
-        VolumeSheet(vm, v, detail, summary, read = komga[v.id]?.completed == true, onToggleRead = { setVolumeRead(v, komga[v.id]?.completed != true) }, onDismiss = { shown = null }, onRead = {
+        val isRead = readingOf(v)?.completed == true
+        VolumeSheet(vm, v, detail, summary, read = isRead, onToggleRead = { setVolumeRead(v, !isRead) }, onDismiss = { shown = null }, onRead = {
             shown = null
             vm.reading = ReaderTarget(v.id, "${detail?.title ?: summary.title} · ${v.label}")
         }, onAuthor = { name ->
@@ -594,8 +641,9 @@ private fun Header(
     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row {
             val coverUrl = vm.coverUrl(d?.coverPath ?: s.coverPath)
+            val fallbackCover = vm.offlineFirstCoverFile(s.id, s.title)
             var big by remember { mutableStateOf(false) }
-            Cover(coverUrl, 104.dp, Modifier.clickable { big = true })
+            Cover(coverUrl, 104.dp, Modifier.clickable { big = true }, fallbackFile = fallbackCover)
             if (big) {
                 // Couverture puis pages d'aperçu du premier tome possédé (GET /api/series/<id>/preview-pages), comme le site.
                 var pages by remember(s.id) { mutableStateOf<List<String>>(emptyList()) }
@@ -613,11 +661,11 @@ private fun Header(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         d?.title ?: s.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold,
-                        textDecoration = TextDecoration.Underline,
-                        modifier = Modifier.weight(1f, fill = false).clickable { onTitleClick() },
+                        textDecoration = if (vm.offlineMode) null else TextDecoration.Underline,
+                        modifier = Modifier.weight(1f, fill = false).then(if (vm.offlineMode) Modifier else Modifier.clickable { onTitleClick() }),
                     )
-                    // Listes personnelles, à côté du titre : toucher pour ajouter ou retirer.
-                    if (d != null) {
+                    // Listes personnelles, à côté du titre : toucher pour ajouter ou retirer (en ligne seulement).
+                    if (d != null && !vm.offlineMode) {
                         val tint = MaterialTheme.colorScheme
                         Box(Modifier.size(30.dp), contentAlignment = Alignment.Center) {
                             WithTip(if (d.isFavorite) "Favori : toucher pour retirer" else "Pas en favori : toucher pour ajouter") {
@@ -647,7 +695,7 @@ private fun Header(
                 (d?.authors ?: s.author)?.let { names ->
                     androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         names.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { name ->
-                            val linked = d?.authorLinks?.containsKey(name) == true
+                            val linked = !vm.offlineMode && d?.authorLinks?.containsKey(name) == true
                             Text(
                                 name, style = MaterialTheme.typography.bodyMedium,
                                 color = if (linked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
@@ -680,8 +728,8 @@ private fun Header(
                 val links = listOfNotNull(
                     d?.komgaUrl?.let { Triple("komga", "Komga", it) }, d?.bedethequeUrl?.let { Triple("bedetheque", "Bédéthèque", it) }, d?.ebdzUrl?.let { Triple("ebdz", "EBDZ", it) },
                 )
-                // Surveillance, téléchargements et liens : repliés par défaut pour laisser la place à la fiche.
-                if (d != null || links.isNotEmpty()) Row(
+                // Surveillance, téléchargements et liens : repliés par défaut pour laisser la place à la fiche (en ligne seulement).
+                if (!vm.offlineMode && (d != null || links.isNotEmpty())) Row(
                     Modifier.clickable { actionsOpen = !actionsOpen }.padding(vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -695,7 +743,7 @@ private fun Header(
             }
         }
         // Panneau « Plus » en pleine largeur sous l'en-tête : une ligne par sujet, libellé à gauche, contrôle à droite.
-        if (actionsOpen) {
+        if (actionsOpen && !vm.offlineMode) {
             val cs = MaterialTheme.colorScheme
             val uri = androidx.compose.ui.platform.LocalUriHandler.current
             val links = listOfNotNull(
@@ -792,10 +840,10 @@ private fun Header(
 
 @Composable
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-private fun VolumeItem(v: VolumeRow, cover: String?, onOpen: () -> Unit, onLongClick: () -> Unit, offline: Boolean, reading: io.github.gwenvador.bullarr.data.KomgaVolumeProgress?, offlineIcon: (@Composable () -> Unit)?, onRead: (() -> Unit)?, onSearch: (() -> Unit)?, onRequest: (() -> Unit)? = null) {
+private fun VolumeItem(v: VolumeRow, cover: String?, fallbackCover: java.io.File? = null, onOpen: () -> Unit, onLongClick: () -> Unit, offline: Boolean, reading: io.github.gwenvador.bullarr.data.KomgaVolumeProgress?, offlineIcon: (@Composable () -> Unit)?, onRead: (() -> Unit)?, onSearch: (() -> Unit)?, onRequest: (() -> Unit)? = null) {
     val cs = MaterialTheme.colorScheme
     Row(Modifier.fillMaxWidth().combinedClickable(onClick = onOpen, onLongClick = onLongClick).padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Cover(cover, 44.dp)
+        Cover(cover, 44.dp, fallbackFile = fallbackCover)
         Spacer(Modifier.width(16.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -846,7 +894,8 @@ private fun VolumeSheet(vm: AppViewModel, v: VolumeRow, detail: SeriesDetail?, s
                 Row {
                     var big by remember(v.id) { mutableStateOf(false) }
                     val coverUrl = vm.coverUrl(v.coverPath)
-                    Cover(coverUrl, 110.dp, Modifier.clickable { big = true })
+                    val localCover = vm.offline.store.pageFile(v.id, 1).takeIf { it.isFile && it.length() > 0 }
+                    Cover(coverUrl, 110.dp, Modifier.clickable { big = true }, fallbackFile = localCover)
                     if (big) {
                         // Couverture puis quelques pages de l'album (pages du lecteur), comme l'aperçu de la fiche série.
                         val api = vm.api
@@ -863,7 +912,7 @@ private fun VolumeSheet(vm: AppViewModel, v: VolumeRow, detail: SeriesDetail?, s
                         val meta = listOfNotNull(c("publisher"), date.ifBlank { null }, c("genre")).joinToString(" · ")
                         if (meta.isNotEmpty()) Text(meta, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                         c("communityrating")?.let { r ->
-                            Text("★ $r / 5" + (c("communityratingcount")?.let { " ($it avis)" } ?: ""), style = MaterialTheme.typography.bodyMedium, color = cs.tertiary, modifier = Modifier.clickable(onClick = onReviews))
+                            Text("★ $r / 5" + (c("communityratingcount")?.let { " ($it avis)" } ?: ""), style = MaterialTheme.typography.bodyMedium, color = cs.tertiary, modifier = if (vm.offlineMode) Modifier else Modifier.clickable(onClick = onReviews))
                         }
                         if (vm.offline.isDownloaded(v.id)) IconTag(Icons.Outlined.OfflinePin, "Disponible hors ligne", cs.primary, "Téléchargé sur le téléphone")
                         UpscaleStateTag(v)
@@ -889,12 +938,12 @@ private fun VolumeSheet(vm: AppViewModel, v: VolumeRow, detail: SeriesDetail?, s
                         }
                     }
                     if (v.owned) OfflineButton(vm, v.id, "${detail?.title ?: summary.title} · ${v.label}", iconOnly = true)
-                    if (onRequest != null) VolumeRequestButton(v, onRequest, tonal = true)
-                    if (!vm.isReader) WithTip(if (v.owned) "Chercher (remplacer)" else "Chercher ce tome") {
+                    if (onRequest != null && !vm.offlineMode) VolumeRequestButton(v, onRequest, tonal = true)
+                    if (!vm.isReader && !vm.offlineMode) WithTip(if (v.owned) "Chercher (remplacer)" else "Chercher ce tome") {
                         androidx.compose.material3.FilledTonalIconButton(onClick = onSearch) { Icon(Icons.Outlined.Search, contentDescription = if (v.owned) "Chercher (remplacer)" else "Chercher ce tome") }
                     }
-                    c("web")?.let { web -> Logo("bedetheque", "Bédéthèque", 28.dp, Modifier.clickable { runCatching { uri.openUri(web) } }, tip = false) }
-                    v.komgaUrl?.let { k -> Logo("komga", "Lire dans Komga", 28.dp, Modifier.clickable { runCatching { uri.openUri(k) } }, tip = false) }
+                    if (!vm.offlineMode) c("web")?.let { web -> Logo("bedetheque", "Bédéthèque", 28.dp, Modifier.clickable { runCatching { uri.openUri(web) } }, tip = false) }
+                    if (!vm.offlineMode) v.komgaUrl?.let { k -> Logo("komga", "Lire dans Komga", 28.dp, Modifier.clickable { runCatching { uri.openUri(k) } }, tip = false) }
                 }
             }
             c("summary")?.let { item { Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 16.dp)) } }

@@ -98,8 +98,10 @@ fun AboutScreen(vm: AppViewModel) {
                 Text("Version ${vm.installedVersion}", style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
             }
         }
-        UpdateCard(vm)
-        MihonCard(vm)
+        if (!vm.offlineMode) {
+            UpdateCard(vm)
+            MihonCard(vm)
+        }
         Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors()) {
             Column(Modifier.padding(vertical = 8.dp)) {
                 Text("Liens", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))

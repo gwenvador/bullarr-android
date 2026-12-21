@@ -81,12 +81,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 import io.github.gwenvador.bullarr.data.SeriesSummary
 import io.github.gwenvador.bullarr.data.normalize
 
 @Composable
 fun LibraryScreen(vm: AppViewModel, onOpen: (SeriesSummary) -> Unit) {
-    LaunchedEffect(vm.api) { vm.loadLibrary() }
+    LaunchedEffect(vm.api, vm.offlineMode) { vm.loadLibrary() }
     val q = vm.query
     var addQuery by remember { androidx.compose.runtime.mutableStateOf<String?>(null) }
     val filters = vm.filters
@@ -94,14 +95,36 @@ fun LibraryScreen(vm: AppViewModel, onOpen: (SeriesSummary) -> Unit) {
     var sheet by remember { androidx.compose.runtime.mutableStateOf(false) }
     val inName = vm.searchInName
     val inTags = vm.searchInTags
-    val filtered = remember(vm.series, q, filters, vm.sort, vm.sortDesc, inName, inTags) {
+    val offlineBySeries = remember(vm.offline.version) { vm.offline.downloadedBySeries() }
+    fun offlineOf(s: SeriesSummary) = (offlineBySeries.first[s.id] ?: 0) + (offlineBySeries.second[s.title] ?: 0)
+    val offlineMode = vm.offlineMode
+    val baseSeries = remember(vm.series, offlineMode, vm.offline.version) {
+        if (!offlineMode) vm.series
+        else {
+            val fromCache = vm.series.filter { offlineOf(it) > 0 }
+            if (fromCache.isNotEmpty() || vm.libraries.size > 1) fromCache
+            else {
+                // Secours si le cache de la bibliothèque n'existe pas encore : synthétise depuis les copies locales.
+                vm.offline.store.list().groupBy { it.meta.seriesId ?: it.meta.seriesTitle.hashCode() }.map { (sid, items) ->
+                    val title = items.first().meta.seriesTitle ?: "Série"
+                    SeriesSummary(
+                        id = items.first().meta.seriesId ?: sid, title = title, author = null, year = null,
+                        coverPath = null, volumeCount = items.size, totalKnown = null, missingCount = 0,
+                        isOneshot = false, searchKey = normalize(title), nameKey = normalize(title),
+                        ownedTomes = items.size,
+                    )
+                }
+            }
+        }
+    }
+    val filtered = remember(baseSeries, q, filters, vm.sort, vm.sortDesc, inName, inTags, offlineMode) {
         val terms = normalize(q).split(' ').filter { it.isNotBlank() }
         // Chaque mot doit se trouver dans le nom ou dans les tags, selon les cases cochées.
         fun hit(s: SeriesSummary, t: String) = (inName && t in s.nameKey) || (inTags && t in s.tagsKey)
         // Séries sans aucun volume disponible : masquées par défaut ; visibles en cherchant leur nom
         // ou avec le filtre « Nombre de volumes → Aucun ».
-        val showEmpty = terms.isNotEmpty() || "0" in filters.volumes
-        vm.sort.sorted(vm.series.filter { s ->
+        val showEmpty = offlineMode || terms.isNotEmpty() || "0" in filters.volumes
+        vm.sort.sorted(baseSeries.filter { s ->
             (showEmpty || s.volumeCount > 0) && (terms.isEmpty() || terms.all { hit(s, it) }) && filters.matches(s)
         }, vm.sortDesc)
     }
@@ -110,22 +133,13 @@ fun LibraryScreen(vm: AppViewModel, onOpen: (SeriesSummary) -> Unit) {
     // Sélection multiple (appui long sur une série) : MAJ Bédéthèque, scan, suppression.
     var selected by rememberSaveable { androidx.compose.runtime.mutableStateOf(emptyList<Int>()) }
     var confirmDelete by remember { androidx.compose.runtime.mutableStateOf(false) }
+    var confirmDeleteOffline by remember { androidx.compose.runtime.mutableStateOf(false) }
     var confirmDownload by remember { androidx.compose.runtime.mutableStateOf(false) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
-    val offlineBySeries = remember(vm.offline.version) { vm.offline.downloadedBySeries() }
     val context = androidx.compose.ui.platform.LocalContext.current
     val uiPrefs = remember(context) { context.getSharedPreferences("library_ui", android.content.Context.MODE_PRIVATE) }
     var showPosterDetails by remember { androidx.compose.runtime.mutableStateOf(uiPrefs.getBoolean("poster_details_visible", true)) }
     androidx.activity.compose.BackHandler(enabled = selected.isNotEmpty()) { selected = emptyList() }
-    // Appui long sur une série : menu pour l'ajouter / la retirer des favoris et de « à lire plus tard ».
-    var menuFor by remember { androidx.compose.runtime.mutableStateOf<SeriesSummary?>(null) }
-    fun setList(sm: SeriesSummary, toReadLater: Boolean? = null, isFavorite: Boolean? = null) {
-        val api = vm.api ?: return
-        launchAction(scope, context, "Liste mise à jour") {
-            ItemActions.setSeriesReadingLists(api, sm.id, toReadLater, isFavorite)
-            vm.updateSeriesRow(sm.id) { row -> row.copy(toReadLater = toReadLater ?: row.toReadLater, isFavorite = isFavorite ?: row.isFavorite) }
-        }
-    }
     fun toggle(id: Int) { selected = if (id in selected) selected - id else selected + id }
     fun batch(ok: String, reload: Boolean, one: suspend (io.github.gwenvador.bullarr.data.BullarrApi, Int) -> Unit) {
         val api = vm.api ?: return
@@ -169,12 +183,18 @@ fun LibraryScreen(vm: AppViewModel, onOpen: (SeriesSummary) -> Unit) {
                 IconButton(onClick = { selected = emptyList() }) { Icon(Icons.Outlined.Clear, contentDescription = "Annuler la sélection") }
                 Text("${selected.size}", style = MaterialTheme.typography.titleMedium, maxLines = 1, modifier = Modifier.weight(1f))
                 IconButton(onClick = { selected = filtered.map { it.id } }) { Icon(Icons.Outlined.SelectAll, contentDescription = "Tout sélectionner") }
-                IconButton(onClick = { confirmDownload = true }) { Icon(Icons.Outlined.DownloadForOffline, contentDescription = "Télécharger hors ligne") }
-                // Métadonnées, scan et suppression : réservés aux administrateurs.
-                if (!vm.isReader) {
-                IconButton(onClick = { batch("Mise à jour lancée", false) { a, id -> ItemActions.updateSeriesMetadata(a, id) } }) { Icon(Icons.Outlined.Sync, contentDescription = "Mettre à jour les métadonnées (Bédéthèque)") }
-                IconButton(onClick = { batch("Scan lancé", true) { a, id -> ItemActions.scanSeries(a, id) } }) { Icon(Icons.Outlined.Refresh, contentDescription = "Scanner les fichiers") }
-                IconButton(onClick = { confirmDelete = true }) { Icon(Icons.Outlined.Delete, contentDescription = "Supprimer", tint = MaterialTheme.colorScheme.error) }
+                if (offlineMode) {
+                    IconButton(onClick = { confirmDeleteOffline = true }) {
+                        Icon(Icons.Outlined.Delete, contentDescription = "Supprimer les copies hors ligne", tint = MaterialTheme.colorScheme.error)
+                    }
+                } else {
+                    IconButton(onClick = { confirmDownload = true }) { Icon(Icons.Outlined.DownloadForOffline, contentDescription = "Télécharger hors ligne") }
+                    // Métadonnées, scan et suppression : réservés aux administrateurs.
+                    if (!vm.isReader) {
+                        IconButton(onClick = { batch("Mise à jour lancée", false) { a, id -> ItemActions.updateSeriesMetadata(a, id) } }) { Icon(Icons.Outlined.Sync, contentDescription = "Mettre à jour les métadonnées (Bédéthèque)") }
+                        IconButton(onClick = { batch("Scan lancé", true) { a, id -> ItemActions.scanSeries(a, id) } }) { Icon(Icons.Outlined.Refresh, contentDescription = "Scanner les fichiers") }
+                        IconButton(onClick = { confirmDelete = true }) { Icon(Icons.Outlined.Delete, contentDescription = "Supprimer", tint = MaterialTheme.colorScheme.error) }
+                    }
                 }
             } else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(0.dp)) {
                 androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalMinimumInteractiveComponentSize provides 0.dp) {
@@ -220,8 +240,8 @@ fun LibraryScreen(vm: AppViewModel, onOpen: (SeriesSummary) -> Unit) {
                         Icon(Icons.Outlined.FilterList, contentDescription = "Filtres")
                     }
                 }
-                // Albums hors ligne (remplace l'ancien onglet « Hors ligne »).
-                IconButton(onClick = { vm.subTab[Section.Library] = 1 }, modifier = Modifier.size(38.dp)) {
+                // Albums hors ligne (en ligne seulement : hors ligne la bibliothèque n'affiche déjà que les séries téléchargées).
+                if (!offlineMode) IconButton(onClick = { vm.subTab[Section.Library] = 1 }, modifier = Modifier.size(38.dp)) {
                     Icon(Icons.Outlined.OfflinePin, contentDescription = "Albums hors ligne")
                 }
                 // Liste ↔ grille de couvertures.
@@ -263,41 +283,25 @@ fun LibraryScreen(vm: AppViewModel, onOpen: (SeriesSummary) -> Unit) {
             }
             vm.selectedLibrary?.let { lib ->
                 Text(
-                    "${filtered.size} série(s)" + (lib.volumesCount?.let { " · $it tomes" } ?: ""),
+                    if (offlineMode) "${filtered.size} série(s) hors ligne"
+                    else "${filtered.size} série(s)" + (lib.volumesCount?.let { " · $it tomes" } ?: ""),
                     style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(start = 12.dp, bottom = 2.dp), maxLines = 1,
                 )
             }
         }
         }
-        menuFor?.let { sm ->
-            // Relit la série à jour : le menu reflète l'état courant après chaque action.
-            val cur = vm.series.firstOrNull { it.id == sm.id } ?: sm
-            androidx.compose.material3.AlertDialog(
-                onDismissRequest = { menuFor = null },
-                title = { Text(cur.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                text = {
-                    Column {
-                        androidx.compose.material3.TextButton(onClick = { menuFor = null; setList(cur, isFavorite = !cur.isFavorite) }, modifier = Modifier.fillMaxWidth()) {
-                            Icon(if (cur.isFavorite) Icons.Filled.Star else Icons.Outlined.StarBorder, contentDescription = null)
-                            Spacer(Modifier.width(12.dp))
-                            Text(if (cur.isFavorite) "Retirer des favoris" else "Ajouter aux favoris", Modifier.weight(1f))
-                        }
-                        androidx.compose.material3.TextButton(onClick = { menuFor = null; setList(cur, toReadLater = !cur.toReadLater) }, modifier = Modifier.fillMaxWidth()) {
-                            Icon(if (cur.toReadLater) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder, contentDescription = null)
-                            Spacer(Modifier.width(12.dp))
-                            Text(if (cur.toReadLater) "Retirer de « à lire plus tard »" else "Ajouter à « à lire plus tard »", Modifier.weight(1f))
-                        }
-                        androidx.compose.material3.TextButton(onClick = { menuFor = null; toggle(cur.id) }, modifier = Modifier.fillMaxWidth()) {
-                            Icon(Icons.Outlined.CheckCircle, contentDescription = null)
-                            Spacer(Modifier.width(12.dp))
-                            Text("Sélectionner", Modifier.weight(1f))
-                        }
-                    }
-                },
-                confirmButton = { androidx.compose.material3.TextButton(onClick = { menuFor = null }) { Text("Fermer") } },
-            )
-        }
+        if (confirmDeleteOffline) ConfirmDialog(
+            "Supprimer les copies hors ligne (${selected.size} série(s)) ?",
+            "Les albums téléchargés de ces séries seront supprimés de l'appareil. Ils restent sur Bullarr.",
+            "Supprimer", onConfirm = {
+                val ids = selected.toSet()
+                val titles = filtered.filter { it.id in ids }.map { it.title }.toSet()
+                selected = emptyList(); confirmDeleteOffline = false
+                vm.offline.store.list().filter { it.meta.seriesId in ids || (it.meta.seriesId == null && it.meta.seriesTitle in titles) }
+                    .forEach { vm.offline.delete(it.meta.volumeId) }
+            }, onDismiss = { confirmDeleteOffline = false },
+        )
         if (confirmDownload) ConfirmDialog(
             "Télécharger ${selected.size} série(s) hors ligne ?",
             "Tous les tomes possédés des séries sélectionnées seront téléchargés sur le téléphone. Cela peut être volumineux.",
@@ -322,16 +326,16 @@ fun LibraryScreen(vm: AppViewModel, onOpen: (SeriesSummary) -> Unit) {
             "Les dossiers et fichiers des séries sélectionnées seront supprimés du disque. Cette action est irréversible.",
             "Supprimer", onConfirm = { batch("Séries supprimées", true) { a, id -> ItemActions.deleteSeries(a, id) } }, onDismiss = { confirmDelete = false },
         )
-        if (sheet) LibraryFilterSheet(vm.series, filters, filtered.size, onChange = { vm.filters = it }, onDismiss = { sheet = false })
-        if (vm.libraryLoading && vm.series.isEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
+        if (sheet) LibraryFilterSheet(baseSeries, filters, filtered.size, onChange = { vm.filters = it }, onDismiss = { sheet = false })
+        if (vm.libraryLoading && vm.series.isEmpty() && !offlineMode) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
 
         // « Continuer la lecture » lu dans Komga par le serveur, comme le site ; sans Komga (ou hors
         // réseau), les albums commencés sur l'appareil. Tirer la liste resynchronise avec Komga.
         var keepTick by remember { androidx.compose.runtime.mutableIntStateOf(0) }
         var syncFirst by remember { androidx.compose.runtime.mutableStateOf(false) }
         var syncing by remember { androidx.compose.runtime.mutableStateOf(false) }
-        LaunchedEffect(vm.selectedLibrary?.id, vm.progressVersion, keepTick) {
-            val api = vm.api ?: run { vm.keepReadingLocal = true; return@LaunchedEffect }
+        LaunchedEffect(vm.onlineApi, vm.selectedLibrary?.id, vm.progressVersion, keepTick) {
+            val api = vm.onlineApi ?: run { vm.keepReadingLocal = true; return@LaunchedEffect }
             if (syncFirst) { syncFirst = false; syncing = true; runCatching { io.github.gwenvador.bullarr.data.syncKomgaReading(api) } }
             runCatching { io.github.gwenvador.bullarr.data.loadKeepReading(api, vm.selectedLibrary?.id) }
                 .onSuccess { vm.keepReading = it; vm.keepReadingLocal = it == null }
@@ -345,28 +349,43 @@ fun LibraryScreen(vm: AppViewModel, onOpen: (SeriesSummary) -> Unit) {
         LaunchedEffect(vm.libraryLoading) { if (!vm.libraryLoading) pulled = false }
         PullToRefreshBox(
             isRefreshing = pulled && vm.libraryLoading,
-            onRefresh = { pulled = true; vm.loadLibrary(force = true); syncKeepReading() },
+            onRefresh = {
+                if (offlineMode) scope.launch { vm.probeServer() }
+                else { pulled = true; vm.loadLibrary(force = true); syncKeepReading() }
+            },
             modifier = Modifier.fillMaxSize(),
         ) {
             // Albums commencés : en tête, tant qu'aucune recherche, filtre ni sélection n'est en cours.
-            val local = remember(vm.progressVersion) { vm.reads.recent() }
-            // Pendant le premier chargement, rien plutôt que la liste de l'appareil (évite le saut 4 → 20).
-            val recent = vm.keepReading ?: if (vm.keepReadingLocal) local else emptyList()
+            val local = remember(vm.progressVersion, vm.offline.version, offlineMode) {
+                vm.reads.recent().let { list -> if (offlineMode) list.filter { vm.offline.isDownloaded(it.volumeId) } else list }
+            }
+            val localOffline = remember(vm.progressVersion, vm.offline.version) {
+                vm.reads.recent().filter { vm.offline.isDownloaded(it.volumeId) }
+            }
+            // Réseau instable : garde toujours les albums téléchargés en cours de lecture même si Komga tarde ou échoue.
+            val recent = if (offlineMode) local else {
+                val base = vm.keepReading ?: if (vm.keepReadingLocal) local else emptyList()
+                val seen = base.map { it.volumeId }.toSet()
+                base + localOffline.filter { it.volumeId !in seen }
+            }
             val showRecent = recent.isNotEmpty() && q.isBlank() && filters.isEmpty && selected.isEmpty()
             val header: @Composable () -> Unit = {
                 Column {
-                    vm.libraryError?.let {
+                    if (!offlineMode) vm.libraryError?.let {
                         ErrorCard(it, Modifier.padding(16.dp), onRetry = { vm.loadLibrary(force = true) })
                         androidx.compose.material3.TextButton(
                             onClick = { vm.subTab[Section.Library] = 1 },
                             modifier = Modifier.padding(horizontal = 8.dp),
                         ) { Text("Sans réseau ? Ouvrir les albums hors ligne") }
                     }
-                    if (!vm.libraryLoading && vm.libraryError == null && vm.libraries.isEmpty()) {
+                    if (!offlineMode && !vm.libraryLoading && vm.libraryError == null && vm.libraries.isEmpty()) {
                         EmptyState("Aucune bibliothèque", "Créez-en une dans l'interface web de Bullarr.")
                     }
+                    if (offlineMode && filtered.isEmpty() && q.isBlank() && filters.isEmpty) {
+                        EmptyState("Aucun album hors ligne", "Téléchargez des albums depuis une série pour les lire sans réseau.")
+                    }
                     if (showRecent) ContinueReading(vm, recent)
-                    if (filtered.isEmpty() && vm.series.isNotEmpty()) Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+                    if (filtered.isEmpty() && baseSeries.isNotEmpty()) Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
                         EmptyState("Aucun résultat", if (q.isNotBlank()) "pour « $q »" + (if (!filters.isEmpty) " avec ces filtres" else "") else "Aucune série ne correspond aux filtres.")
                         if (!filters.isEmpty) androidx.compose.material3.TextButton(onClick = { vm.filters = LibraryFilters() }) { Text("Réinitialiser les filtres") }
                     }
@@ -382,8 +401,7 @@ fun LibraryScreen(vm: AppViewModel, onOpen: (SeriesSummary) -> Unit) {
                     Text((if (vm.isReader) "Demander « " else "Ajouter « ") + "${q.trim()} »", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            fun offlineOf(s: SeriesSummary) = (offlineBySeries.first[s.id] ?: 0) + (offlineBySeries.second[s.title] ?: 0)
-            fun longClick(s: SeriesSummary) { if (selected.isNotEmpty()) toggle(s.id) else menuFor = s }
+            fun longClick(s: SeriesSummary) { toggle(s.id) }
             fun click(s: SeriesSummary) { if (selected.isNotEmpty()) toggle(s.id) else onOpen(s) }
             if (vm.libraryGrid) {
                 androidx.compose.foundation.lazy.grid.LazyVerticalGrid(
@@ -394,17 +412,17 @@ fun LibraryScreen(vm: AppViewModel, onOpen: (SeriesSummary) -> Unit) {
                     item(key = "header", span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }) { header() }
                     items(filtered.size, key = { filtered[it].id }) { i ->
                         val s = filtered[i]
-                        SeriesCell(s, vm.coverUrl(s.coverPath), selected = s.id in selected, offline = offlineOf(s), showDetails = showPosterDetails, onLongClick = { longClick(s) }) { click(s) }
+                        SeriesCell(s, vm.coverUrl(s.coverPath), selected = s.id in selected, offline = offlineOf(s), showDetails = showPosterDetails, fallbackCover = vm.offlineFirstCoverFile(s.id, s.title), onLongClick = { longClick(s) }) { click(s) }
                     }
-                    if (q.isNotBlank()) item(key = "add", span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }) { addRow() }
+                    if (q.isNotBlank() && !offlineMode) item(key = "add", span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }) { addRow() }
                 }
             } else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 0.dp, bottom = 8.dp)) {
                 item(key = "header") { header() }
                 items(filtered, key = { it.id }) { s ->
-                    SeriesRow(s, vm.coverUrl(s.coverPath), selected = s.id in selected, offline = offlineOf(s), onLongClick = { longClick(s) }) { click(s) }
+                    SeriesRow(s, vm.coverUrl(s.coverPath), selected = s.id in selected, offline = offlineOf(s), fallbackCover = vm.offlineFirstCoverFile(s.id, s.title), onLongClick = { longClick(s) }) { click(s) }
                     HorizontalDivider(Modifier.padding(start = 84.dp), color = MaterialTheme.colorScheme.outlineVariant)
                 }
-                if (q.isNotBlank()) item(key = "add") { addRow() }
+                if (q.isNotBlank() && !offlineMode) item(key = "add") { addRow() }
             }
             addQuery?.let { aq -> SeriesAddDialog(vm, onDismiss = { addQuery = null }, initialQuery = aq, onAdded = { sid, title -> addQuery = null; vm.openSeriesById(sid, title) }) }
         }
@@ -442,7 +460,11 @@ private fun ContinueReading(vm: AppViewModel, recent: List<io.github.gwenvador.b
                     },
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Cover((r.coverPath ?: series?.coverPath)?.let { vm.coverUrl(it) }, 92.dp)
+                    Cover(
+                        (r.coverPath ?: series?.coverPath)?.let { vm.coverUrl(it) },
+                        92.dp,
+                        fallbackFile = vm.offline.store.pageFile(r.volumeId, 1).takeIf { it.isFile && it.length() > 0 },
+                    )
                     androidx.compose.material3.LinearProgressIndicator(
                         progress = { ((r.page + 1).toFloat() / r.total.coerceAtLeast(1)).coerceIn(0f, 1f) },
                         modifier = Modifier.fillMaxWidth(), color = cs.primary, trackColor = cs.surfaceVariant,
@@ -459,7 +481,7 @@ private fun ContinueReading(vm: AppViewModel, recent: List<io.github.gwenvador.b
 /** Case de la grille : pastille En cours/Finie en haut à gauche, ratio possédés/parus en bas à droite, titre et volumes dessous. */
 @Composable
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-private fun SeriesCell(s: SeriesSummary, cover: String?, selected: Boolean, offline: Int, showDetails: Boolean = true, onLongClick: () -> Unit, onClick: () -> Unit) {
+private fun SeriesCell(s: SeriesSummary, cover: String?, selected: Boolean, offline: Int, showDetails: Boolean = true, fallbackCover: java.io.File? = null, onLongClick: () -> Unit, onClick: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     val white = androidx.compose.ui.graphics.Color.White
     val rawStatus = (s.bedethequeStatus ?: "").lowercase()
@@ -488,6 +510,7 @@ private fun SeriesCell(s: SeriesSummary, cover: String?, selected: Boolean, offl
                 cover, maxWidth,
                 Modifier.shadow(3.dp, RoundedCornerShape(10.dp)).clip(RoundedCornerShape(10.dp))
                     .then(if (selected) Modifier.border(3.dp, cs.primary, RoundedCornerShape(10.dp)) else Modifier),
+                fallbackFile = fallbackCover,
             )
             if (selected) {
                 Icon(
@@ -573,7 +596,7 @@ private fun LibraryPicker(vm: AppViewModel, modifier: Modifier = Modifier) {
 /** Petit curseur discret (piste fine, pastille de 12 dp) pour la taille des miniatures. */
 @Composable
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
-private fun SizeSlider(value: Float, onChange: (Float) -> Unit, range: ClosedFloatingPointRange<Float>, modifier: Modifier = Modifier) {
+internal fun SizeSlider(value: Float, onChange: (Float) -> Unit, range: ClosedFloatingPointRange<Float>, modifier: Modifier = Modifier) {
     val cs = MaterialTheme.colorScheme
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         Icon(Icons.Outlined.GridView, contentDescription = null, tint = cs.onSurfaceVariant, modifier = Modifier.size(14.dp))
@@ -594,7 +617,7 @@ private fun SizeSlider(value: Float, onChange: (Float) -> Unit, range: ClosedFlo
 
 @Composable
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-private fun SeriesRow(s: SeriesSummary, cover: String?, selected: Boolean, offline: Int, onLongClick: () -> Unit, onClick: () -> Unit) {
+private fun SeriesRow(s: SeriesSummary, cover: String?, selected: Boolean, offline: Int, fallbackCover: java.io.File? = null, onLongClick: () -> Unit, onClick: () -> Unit) {
     Row(
         Modifier.fillMaxWidth()
             .background(if (selected) MaterialTheme.colorScheme.primaryContainer else androidx.compose.ui.graphics.Color.Transparent)
@@ -603,7 +626,7 @@ private fun SeriesRow(s: SeriesSummary, cover: String?, selected: Boolean, offli
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.width(52.dp).clip(RoundedCornerShape(6.dp))) {
-            Cover(cover, 52.dp)
+            Cover(cover, 52.dp, fallbackFile = fallbackCover)
             ReadProgressBar(s, Modifier.align(Alignment.BottomCenter), height = 3.dp)
         }
         Spacer(Modifier.width(16.dp))

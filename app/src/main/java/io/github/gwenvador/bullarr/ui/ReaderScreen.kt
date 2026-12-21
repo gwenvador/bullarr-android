@@ -124,7 +124,8 @@ private val Context.activity: Activity?
 @Composable
 fun ReaderScreen(vm: AppViewModel, target: ReaderTarget, onClose: () -> Unit) {
     // Hors connexion (non connecté) : un client factice suffit, les albums copiés sont lus sans réseau.
-    val online = vm.api != null
+    // Mode hors ligne (réseau coupé ou serveur injoignable) : lecture de la copie locale, sans attendre le serveur.
+    val online = vm.api != null && !vm.offlineMode
     val api = vm.api ?: remember { BullarrApi("http://localhost/", "") }
     val view = LocalView.current
     val context = LocalContext.current
@@ -150,18 +151,10 @@ fun ReaderScreen(vm: AppViewModel, target: ReaderTarget, onClose: () -> Unit) {
     LaunchedEffect(target.volumeId, attempt) {
         error = null
         try {
-            // Copie hors ligne : le lecteur démarre sans réseau.
-            // En ligne, l'avancement Komga du serveur est repris même pour une copie hors ligne.
+            // Copie hors ligne : ouverture immédiate sans jamais attendre un réseau lent ou instable.
             val stored = vm.offline.store.metaOf(target.volumeId)
-            meta = if (stored == null) parseReaderMeta(target.volumeId, api.getObject("api/volumes/${target.volumeId}/reader"))
-            else if (!online) stored
-            else try {
-                kotlinx.coroutines.withTimeout(3000) {
-                    val s = parseReaderMeta(target.volumeId, api.getObject("api/volumes/${target.volumeId}/reader"))
-                    stored.copy(resumePage = s.resumePage, readCompleted = s.readCompleted)
-                }
-            } catch (e: CancellationException) { if (e is kotlinx.coroutines.TimeoutCancellationException) stored else throw e }
-            catch (e: Exception) { stored }
+            meta = if (stored != null) stored
+            else parseReaderMeta(target.volumeId, api.getObject("api/volumes/${target.volumeId}/reader"))
         }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) { error = e.readable() }
@@ -174,7 +167,7 @@ fun ReaderScreen(vm: AppViewModel, target: ReaderTarget, onClose: () -> Unit) {
         val sid = m.seriesId ?: return@LaunchedEffect
         neighbours = try {
             if (!online) throw IllegalStateException()
-            val d = parseSeriesDetail(api.getObject("api/series/$sid"))
+            val d = kotlinx.coroutines.withTimeout(2500) { parseSeriesDetail(api.getObject("api/series/$sid")) }
             val owned = d.volumes.filter { it.owned }
             val i = owned.indexOfFirst { it.id == m.volumeId }
             fun at(j: Int) = owned.getOrNull(j)?.takeIf { i >= 0 }?.let { ReaderTarget(it.id, "${d.title} · ${it.label}") }
@@ -293,17 +286,22 @@ private fun Reader(
     // Barres masquées après quelques secondes.
     LaunchedEffect(bars, barsTick) { if (bars) { delay(3500); bars = false } }
     // Mémorise la page (et l'album pour « Continuer la lecture ») ; un album fini repart du début.
-    LaunchedEffect(current, atEnd) { progress.save(meta.volumeId, if (atEnd) total - 1 else current, total, meta) }
+    LaunchedEffect(current, atEnd) {
+        progress.save(meta.volumeId, if (atEnd) total - 1 else current, total, meta)
+        if (!online && (current > 0 || atEnd)) progress.markDirty(meta.volumeId)
+    }
     // Envoie la page lue à Bullarr, qui la transmet à Komga (sans effet si Komga n'est pas relié).
     LaunchedEffect(current, atEnd) {
         if (!online) return@LaunchedEffect
         delay(2000)
-        runCatching {
+        val ok = runCatching {
             api.postObject(
                 "api/volumes/${meta.volumeId}/reader/progress",
                 JSONObject().put("page", if (atEnd) total else current + 1).put("completed", atEnd),
             )
-        }
+        }.isSuccess
+        if (ok) progress.clearDirty(meta.volumeId)
+        else if (current > 0 || atEnd) progress.markDirty(meta.volumeId)
     }
     // Précharge d'abord la page courante, puis les suivantes (et la précédente pour revenir).
     LaunchedEffect(current, Upscaler.enabled, Upscaler.model) {

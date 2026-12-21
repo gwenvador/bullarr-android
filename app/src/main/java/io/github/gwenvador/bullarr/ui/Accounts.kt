@@ -346,7 +346,7 @@ fun ProfileScreen(vm: AppViewModel) {
     val api = vm.api ?: return
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    var profile by remember { mutableStateOf<JSONObject?>(null) }
+    var profile by remember { mutableStateOf<JSONObject?>(vm.readProfileCache()) }
     var error by remember { mutableStateOf<String?>(null) }
     var presets by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var busy by remember { mutableStateOf(false) }
@@ -360,8 +360,10 @@ fun ProfileScreen(vm: AppViewModel) {
     fun applyProfile(p: JSONObject) {
         profile = p; name = p.str("name").orEmpty(); email = p.str("email").orEmpty()
         vm.avatarUrl = p.str("avatar_url"); vm.profileName = p.str("name") ?: vm.profileName
+        vm.saveProfileCache(p)
     }
-    LaunchedEffect(api) {
+    LaunchedEffect(api, vm.offlineMode) {
+        if (vm.offlineMode) return@LaunchedEffect
         try { applyProfile(api.getObject("api/auth/profile").getJSONObject("profile")) } catch (e: Exception) { error = e.readable() }
         runCatching { presets = api.getObject("api/auth/avatar-presets").optJSONArray("presets").objects() }
     }
@@ -382,6 +384,39 @@ fun ProfileScreen(vm: AppViewModel) {
             val mime = resolver.getType(uri) ?: "image/jpeg"
             api.postMultipart("api/auth/profile/avatar", "avatar", "avatar." + mime.substringAfter('/'), bytes, mime)
         }
+    }
+
+    if (vm.offlineMode) {
+        // Hors ligne : informations de compte en lecture seule (aucune modification serveur).
+        val p = profile
+        val displayName = p?.str("name") ?: p?.str("username") ?: vm.profileName ?: vm.settings.username.ifBlank { "Utilisateur" }
+        val roleText = listOfNotNull(
+            if ((p?.str("role") ?: vm.role) == "reader") "Lecteur" else "Administrateur",
+            when (p?.str("type") ?: vm.settings.authMode) {
+                "local", "password" -> "compte local"
+                "key" -> "clé API"
+                else -> "SSO"
+            },
+        ).joinToString(" · ")
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Avatar(api, vm.avatarUrl ?: p?.str("avatar_url"), 72.dp)
+                        Spacer(Modifier.width(16.dp))
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(displayName, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(roleText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            p?.str("email")?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            vm.settings.serverUrl.takeIf { it.isNotBlank() }?.let {
+                                Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return
     }
 
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {

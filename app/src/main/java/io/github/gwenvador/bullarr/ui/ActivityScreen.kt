@@ -14,6 +14,18 @@ import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.outlined.RadioButtonUnchecked
+import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Edit
@@ -322,42 +334,101 @@ fun ActivityScreen(vm: AppViewModel, snackbar: SnackbarHostState) {
         },
         dismissButton = { TextButton(onClick = { confirmBatch = false }) { Text("Annuler") } },
     )
-    PullToRefreshBox(
-        isRefreshing = refreshing,
-        onRefresh = { refreshing = true; scope.launch { refresh(); refreshing = false } },
-        modifier = Modifier.fillMaxSize(),
-    ) {
-        LazyColumn(
-            Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            item {
-                // Le nom de l'onglet est déjà affiché au-dessus : pas de second titre « Activité ».
-                if (selected.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { selected = emptyList() }) { Icon(Icons.Outlined.Close, contentDescription = "Annuler la sélection") }
-                    Text("${selected.size}", style = MaterialTheme.typography.titleMedium, maxLines = 1, modifier = Modifier.weight(1f))
-                    IconButton(onClick = { selected = deleters.keys.toList() }) { Icon(Icons.Outlined.SelectAll, contentDescription = "Tout sélectionner") }
-                    IconButton(onClick = { confirmImport = true }, enabled = selected.any { it in trackers }) { Icon(Icons.Outlined.MoveToInbox, contentDescription = "Importer maintenant (import manuel)") }
-                    IconButton(onClick = { assigning = true }, enabled = selected.any { it in trackers }) { Icon(Icons.Outlined.Link, contentDescription = "Assigner ou corriger la série") }
-                    // Une seule ligne sélectionnée, avec une série : icône pour ouvrir sa fiche.
-                    selected.singleOrNull()?.let { key -> importInfo.counts?.waiting.orEmpty().firstOrNull { "w-${it.key}" == key } }
-                        ?.let { w -> importInfo.waitingDetail[waitingKey(w.trackingId, w.filename)] }
-                        ?.let { d -> d.seriesId?.let { sid -> sid to (d.seriesTitle ?: "") } }
-                        ?.let { (sid, title) ->
-                            IconButton(onClick = { vm.openSeriesById(sid, title) }) { Icon(Icons.Outlined.CollectionsBookmark, contentDescription = "Ouvrir la série") }
+    val selectionMode = selected.isNotEmpty()
+    Column(Modifier.fillMaxSize()) {
+        // Barre de sélection épinglée en haut : reste visible pendant le défilement avec libellés clairs.
+        if (selectionMode) {
+            val cs = MaterialTheme.colorScheme
+            val allSelected = deleters.isNotEmpty() && selected.size >= deleters.size
+            val canTrack = selected.any { it in trackers }
+            val singleSeries = selected.singleOrNull()?.let { key -> importInfo.counts?.waiting.orEmpty().firstOrNull { "w-${it.key}" == key } }
+                ?.let { w -> importInfo.waitingDetail[waitingKey(w.trackingId, w.filename)] }
+                ?.let { d -> d.seriesId?.let { sid -> sid to (d.seriesTitle ?: "") } }
+            androidx.compose.material3.Surface(
+                color = cs.surfaceContainerHigh,
+                tonalElevation = 2.dp,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { selected = emptyList() }, modifier = Modifier.size(36.dp)) {
+                            Icon(Icons.Outlined.Close, contentDescription = "Annuler la sélection")
                         }
-                    IconButton(onClick = { confirmBatch = true }) { Icon(Icons.Outlined.DeleteOutline, contentDescription = "Supprimer la sélection", tint = MaterialTheme.colorScheme.error) }
-                }
-            }
-            if (importing) item {
-                Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Import manuel en cours…", style = MaterialTheme.typography.titleSmall)
-                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                        Text(
+                            "${selected.size} sélectionné${if (selected.size > 1) "s" else ""}",
+                            style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
+                            maxLines = 1, modifier = Modifier.weight(1f).padding(start = 4.dp),
+                        )
+                        TextButton(
+                            onClick = { selected = if (allSelected) emptyList() else deleters.keys.toList() },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(34.dp),
+                        ) {
+                            Icon(Icons.Outlined.SelectAll, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (allSelected) "Aucun" else "Tout (${deleters.size})")
+                        }
+                        IconButton(onClick = { confirmBatch = true }, modifier = Modifier.size(36.dp)) {
+                            Icon(Icons.Outlined.DeleteOutline, contentDescription = "Supprimer la sélection", tint = cs.error)
+                        }
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        androidx.compose.material3.FilledTonalButton(
+                            onClick = { confirmImport = true }, enabled = canTrack,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.height(34.dp),
+                        ) {
+                            Icon(Icons.Outlined.MoveToInbox, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Importer", style = MaterialTheme.typography.labelLarge)
+                        }
+                        androidx.compose.material3.OutlinedButton(
+                            onClick = { assigning = true }, enabled = canTrack,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.height(34.dp),
+                        ) {
+                            Icon(Icons.Outlined.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Assigner", style = MaterialTheme.typography.labelLarge)
+                        }
+                        if (singleSeries != null) {
+                            androidx.compose.material3.OutlinedButton(
+                                onClick = { vm.openSeriesById(singleSeries.first, singleSeries.second) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(34.dp),
+                            ) {
+                                Icon(Icons.Outlined.CollectionsBookmark, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Série", style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
                     }
                 }
             }
+            HorizontalDivider(color = cs.outlineVariant)
+        }
+        PullToRefreshBox(
+            isRefreshing = refreshing,
+            onRefresh = { refreshing = true; scope.launch { refresh(); refreshing = false } },
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        ) {
+            LazyColumn(
+                Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (importing) item {
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Import manuel en cours…", style = MaterialTheme.typography.titleSmall)
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
+                        }
+                    }
+                }
             importItems(importInfo)
             fun androidx.compose.foundation.lazy.LazyListScope.pendingItems(list: List<io.github.gwenvador.bullarr.data.PendingDownload>) =
                 items(list, key = { "p-${it.id}" }) { p ->
@@ -401,7 +472,9 @@ fun ActivityScreen(vm: AppViewModel, snackbar: SnackbarHostState) {
             waitingFiles.takeIf { it.isNotEmpty() && !hidePending }?.let { waiting ->
                 items(waiting, key = { "w-${it.key}" }) { w ->
                     WaitingCard(
-                        w, detail = importInfo.waitingDetail[waitingKey(w.trackingId, w.filename)], selected = "w-${w.key}" in selected,
+                        w, detail = importInfo.waitingDetail[waitingKey(w.trackingId, w.filename)],
+                        selected = "w-${w.key}" in selected,
+                        selectionMode = selectionMode,
                         onLongClick = { if (w.trackingId != null) toggle("w-${w.key}") },
                         onTap = {
                             if (selected.isNotEmpty()) { if (w.trackingId != null) toggle("w-${w.key}") }
@@ -467,6 +540,7 @@ fun ActivityScreen(vm: AppViewModel, snackbar: SnackbarHostState) {
                 }
                 if (!hideActive) pendingItems(pendingQuiet)
             }
+        }
         }
     }
 }
@@ -653,7 +727,8 @@ private fun ActionButton(label: String, icon: ImageVector, busy: Boolean, onClic
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun WaitingCard(
-    w: WaitingFile, detail: WaitingDetail?, selected: Boolean, onLongClick: () -> Unit, onTap: () -> Unit,
+    w: WaitingFile, detail: WaitingDetail?, selected: Boolean, selectionMode: Boolean,
+    onLongClick: () -> Unit, onTap: () -> Unit,
     onRetry: suspend (String) -> String,
     onImport: (WaitingDetail) -> Unit = {}, onFix: (WaitingDetail) -> Unit = {}, onDelete: (WaitingDetail) -> Unit = {},
 ) {
@@ -663,76 +738,160 @@ private fun WaitingCard(
     var retrying by remember { mutableStateOf(false) }
     Card(
         modifier = Modifier.fillMaxWidth().selectable(selected, onLongClick, onTap),
-        colors = CardDefaults.cardColors(containerColor = if (selected) cs.primaryContainer else cs.surfaceContainer),
+        shape = RoundedCornerShape(12.dp),
+        border = if (selected) BorderStroke(2.dp, cs.primary) else BorderStroke(1.dp, cs.outlineVariant.copy(alpha = 0.45f)),
+        colors = CardDefaults.cardColors(
+            containerColor = if (selected) cs.primaryContainer.copy(alpha = 0.42f) else cs.surfaceContainer,
+        ),
     ) {
-        Column {
-        Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp, top = 14.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(w.filename, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            // Taille et série assignée ; sans détail (pas encore chargé), seule la ligne d'action reste.
-            if (detail != null) Text(
-                listOfNotNull(detail.sizeBytes?.let { formatBytes(it) }, detail.seriesTitle?.let { "Série : $it" } ?: "Aucune série assignée").joinToString(" · "),
-                style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant,
-            )
-            // Raison pour laquelle le fichier n'est pas importé tout seul ; « prêt » s'il n'y en a pas.
-            val reason = detail?.reason
-            Text(
-                when {
-                    w.trackingId == null -> "Pas de téléchargement suivi : à traiter depuis la page Import du site"
-                    reason != null -> waitingProblem(detail)
-                    else -> "Prêt à importer."
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = if (reason != null) cs.tertiary else cs.onSurfaceVariant,
-            )
-        }
-        // Fichier refusé (incomplet, copie pas finie, échec de lecture) : le serveur le retente
-        // seul (5 s, 10 s, 30 s puis toutes les 30 min) ; « Réessayer » le revérifie tout de suite.
-        val path = detail?.filepath
-        val why = detail?.reason
-        if (path != null && why != null && (why.startsWith("Échec") || why.startsWith("Fichier"))) {
-            if (retrying) androidx.compose.material3.CircularProgressIndicator(Modifier.padding(12.dp).size(20.dp), strokeWidth = 2.dp)
-            else IconButton(onClick = {
-                retrying = true
-                scope.launch {
-                    val msg = runCatching { onRetry(path) }.getOrElse { it.readable() }
-                    android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
-                    retrying = false
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            // En-tête : indicateur de sélection (si mode sélection), nom du fichier et taille.
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (selectionMode) {
+                    Icon(
+                        if (selected) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                        contentDescription = if (selected) "Sélectionné" else "Non sélectionné",
+                        tint = if (selected) cs.primary else cs.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 1.dp).size(20.dp),
+                    )
                 }
-            }) { Icon(Icons.Outlined.Refresh, contentDescription = "Réessayer l'import") }
-        }
-        }
-        // Actions visibles du fichier : importer, corriger la série ou le tome, supprimer.
-        if (w.trackingId != null && detail?.filepath != null) Row(
-            Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            // Prêt : « Importer » (et « Modifier » au besoin). Bloqué : seule la correction est proposée,
-            // importer tel quel échouerait de nouveau.
-            if (detail.reason == null) {
-                androidx.compose.material3.FilledTonalButton(onClick = { onImport(detail) }, modifier = Modifier.padding(start = 10.dp)) {
-                    Icon(Icons.Outlined.MoveToInbox, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Text("Importer", modifier = Modifier.padding(start = 6.dp))
+                Text(
+                    w.filename,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                detail?.sizeBytes?.let { bytes ->
+                    formatBytes(bytes)?.let { sizeTxt ->
+                        Text(
+                            sizeTxt,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = cs.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
                 }
-                TextButton(onClick = { onFix(detail) }) { Text("Modifier") }
-            } else androidx.compose.material3.FilledTonalButton(onClick = { onFix(detail) }, modifier = Modifier.padding(start = 10.dp)) {
-                Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
-                Text(fixLabel(detail), modifier = Modifier.padding(start = 6.dp))
+                val path = detail?.filepath
+                val why = detail?.reason
+                if (!selectionMode && path != null && why != null && (why.startsWith("Échec") || why.startsWith("Fichier"))) {
+                    if (retrying) androidx.compose.material3.CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                    else IconButton(
+                        onClick = {
+                            retrying = true
+                            scope.launch {
+                                val msg = runCatching { onRetry(path) }.getOrElse { it.readable() }
+                                android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+                                retrying = false
+                            }
+                        },
+                        modifier = Modifier.size(28.dp),
+                    ) { Icon(Icons.Outlined.Refresh, contentDescription = "Réessayer l'import", modifier = Modifier.size(18.dp)) }
+                }
             }
-            androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
-            IconButton(onClick = { onDelete(detail) }) { Icon(Icons.Outlined.DeleteOutline, contentDescription = "Supprimer le fichier", tint = cs.error) }
-        }
+            // Badge série associée.
+            if (detail != null) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val hasSeries = detail.seriesTitle != null
+                    Box(
+                        Modifier.clip(RoundedCornerShape(6.dp))
+                            .background(if (hasSeries) cs.secondaryContainer.copy(alpha = 0.7f) else cs.surfaceVariant)
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            detail.seriesTitle ?: "Aucune série assignée",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (hasSeries) cs.onSecondaryContainer else cs.onSurfaceVariant,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+            // Raison compacte du blocage ou statut « prêt ».
+            val reason = detail?.reason
+            val problemText = when {
+                w.trackingId == null -> "Pas de téléchargement suivi : à traiter sur la page Import du site"
+                reason != null -> waitingProblem(detail)
+                else -> "Prêt à importer"
+            }
+            Row(
+                Modifier.fillMaxWidth()
+                    .then(
+                        if (reason != null) Modifier.clip(RoundedCornerShape(8.dp))
+                            .background(cs.tertiaryContainer.copy(alpha = 0.25f))
+                            .padding(horizontal = 8.dp, vertical = 5.dp)
+                        else Modifier,
+                    ),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (reason != null) {
+                    Icon(Icons.Outlined.WarningAmber, contentDescription = null, tint = cs.tertiary, modifier = Modifier.padding(top = 1.dp).size(15.dp))
+                }
+                Text(
+                    problemText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (reason != null) cs.tertiary else cs.onSurfaceVariant,
+                    maxLines = if (selectionMode) 1 else 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            // Actions compactes (masquées en mode sélection pour garder la liste dense et lisible).
+            if (!selectionMode && w.trackingId != null && detail?.filepath != null) {
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (detail.seriesId != null) {
+                        androidx.compose.material3.FilledTonalButton(
+                            onClick = { onImport(detail) },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.height(34.dp),
+                        ) {
+                            Icon(Icons.Outlined.MoveToInbox, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Importer", style = MaterialTheme.typography.labelLarge)
+                        }
+                        androidx.compose.material3.OutlinedButton(
+                            onClick = { onFix(detail) },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.height(34.dp),
+                        ) {
+                            Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(if (detail.reason == null) "Modifier" else fixLabel(detail), style = MaterialTheme.typography.labelLarge)
+                        }
+                    } else {
+                        androidx.compose.material3.FilledTonalButton(
+                            onClick = { onFix(detail) },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.height(34.dp),
+                        ) {
+                            Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(fixLabel(detail), style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    IconButton(onClick = { onDelete(detail) }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Outlined.DeleteOutline, contentDescription = "Supprimer le fichier", tint = cs.error, modifier = Modifier.size(20.dp))
+                    }
+                }
+            }
         }
     }
 }
 
-/** Ce qui bloque le fichier, en une phrase courte (le détail du serveur reste en dessous si besoin). */
+/** Ce qui bloque le fichier, en une phrase concise (sans le suffixe redondant du serveur). */
 private fun waitingProblem(d: WaitingDetail): String {
     val r = d.reason.orEmpty()
+        .replace(Regex("""\s*[-–—]\s*vérifiez puis cliquez sur\s*«\s*Importer\s*»\.?""", RegexOption.IGNORE_CASE), "")
+        .trim()
     return when {
         d.seriesId == null -> "Série inconnue : choisissez la série."
-        "num" in r.lowercase() && "tome" in r.lowercase() -> "Numéro de tome introuvable dans le nom : indiquez le tome."
-        else -> "Bloqué : $r"
+        "num" in r.lowercase() && "tome" in r.lowercase() -> "Numéro de tome introuvable : indiquez le tome."
+        else -> r.ifBlank { "Vérification requise avant import." }
     }
 }
 

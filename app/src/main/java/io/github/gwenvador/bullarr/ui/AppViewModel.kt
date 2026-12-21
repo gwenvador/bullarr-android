@@ -32,6 +32,98 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun readLibCache(name: String): org.json.JSONArray? =
         runCatching { libCacheFile(name).takeIf { it.isFile }?.readText()?.let { org.json.JSONArray(it) } }.getOrNull()
     private fun writeLibCache(name: String, a: org.json.JSONArray) { runCatching { libCacheFile(name).writeText(a.toString()) } }
+    private fun readObjCache(name: String): org.json.JSONObject? =
+        runCatching { libCacheFile(name).takeIf { it.isFile }?.readText()?.let { org.json.JSONObject(it) } }.getOrNull()
+    private fun writeObjCache(name: String, o: org.json.JSONObject) { runCatching { libCacheFile(name).writeText(o.toString()) } }
+
+    fun readProfileCache(): org.json.JSONObject? = readObjCache("profile")
+    fun saveProfileCache(o: org.json.JSONObject) { writeObjCache("profile", o) }
+
+    fun readSeriesDetailCache(id: Int): io.github.gwenvador.bullarr.data.SeriesDetail? =
+        seriesDetailCache[id] ?: readObjCache("series_detail_$id")?.let { raw ->
+            runCatching { io.github.gwenvador.bullarr.data.parseSeriesDetail(raw) }.getOrNull()?.also { seriesDetailCache[id] = it }
+        }
+
+    fun saveSeriesDetail(id: Int, raw: org.json.JSONObject): io.github.gwenvador.bullarr.data.SeriesDetail {
+        writeObjCache("series_detail_$id", raw)
+        return io.github.gwenvador.bullarr.data.parseSeriesDetail(raw).also { seriesDetailCache[id] = it }
+    }
+
+    /** Pré-cache la fiche complète d'une série sur disque (description, métadonnées, tomes) pour le mode hors ligne. */
+    fun cacheSeriesDetailAsync(seriesId: Int) {
+        val client = onlineApi ?: return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                val raw = client.getObject("api/series/$seriesId")
+                writeObjCache("series_detail_$seriesId", raw)
+                val parsed = io.github.gwenvador.bullarr.data.parseSeriesDetail(raw)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { seriesDetailCache[seriesId] = parsed }
+            }
+        }
+    }
+
+    /** Fiche série minimale construite depuis les copies locales si la fiche serveur n'a pas encore été mise en cache. */
+    fun fallbackOfflineDetail(s: SeriesSummary): io.github.gwenvador.bullarr.data.SeriesDetail {
+        val localItems = offline.store.list().filter { it.meta.seriesId == s.id || (it.meta.seriesId == null && it.meta.seriesTitle == s.title) }
+            .sortedBy { Regex("\\d+").find(it.meta.label.orEmpty())?.value?.toIntOrNull() ?: Int.MAX_VALUE }
+        val vols = localItems.map { item ->
+            val lbl = item.meta.label?.takeIf { it.isNotBlank() } ?: item.meta.title ?: "Album ${item.meta.volumeId}"
+            io.github.gwenvador.bullarr.data.VolumeRow(
+                id = item.meta.volumeId, label = lbl, title = item.meta.title?.takeIf { it != s.title && it != lbl },
+                owned = true, coverPath = null, fileSize = item.sizeBytes, pageCount = item.meta.pageCount,
+                format = null, year = s.year, filename = null,
+                number = Regex("\\d+").find(lbl)?.value?.toIntOrNull(),
+                isIntegral = lbl.contains("intégrale", ignoreCase = true),
+                isHs = lbl.startsWith("HS", ignoreCase = true),
+                isEpisode = lbl.contains("épisode", ignoreCase = true),
+                isSpecial = false, comicInfo = null, isbn = null, author = s.author, komgaUrl = null,
+            )
+        }
+        return io.github.gwenvador.bullarr.data.SeriesDetail(
+            id = s.id, title = s.title, libraryName = selectedLibrary?.name, coverPath = s.coverPath,
+            summary = null, status = s.bedethequeStatus, authors = s.author, publishers = null,
+            genre = s.genres.joinToString(", ").ifBlank { null }, years = s.year, totalKnown = s.totalKnown,
+            monitored = false, completeReason = null, isOneshot = s.isOneshot,
+            bedethequeUrl = null, komgaUrl = null, ebdzUrl = null, authorLinks = emptyMap(),
+            tags = s.tags, toReadLater = s.toReadLater, isFavorite = s.isFavorite,
+            volumes = vols, libraryId = selectedLibrary?.id,
+        )
+    }
+
+    /** Première page locale d'un album téléchargé de la série (couverture de secours hors ligne). */
+    fun offlineFirstCoverFile(seriesId: Int, seriesTitle: String? = null): java.io.File? {
+        offline.version
+        val item = offline.store.list()
+            .filter { it.meta.seriesId == seriesId || (it.meta.seriesId == null && seriesTitle != null && it.meta.seriesTitle == seriesTitle) }
+            .minByOrNull { Regex("\\d+").find(it.meta.label.orEmpty())?.value?.toIntOrNull() ?: Int.MAX_VALUE }
+            ?: return null
+        return offline.store.pageFile(item.meta.volumeId, 1).takeIf { it.isFile && it.length() > 0 }
+    }
+
+    /** Pousse au serveur les états de lecture modifiés hors ligne dès le retour en ligne. */
+    fun syncDirtyReadingProgress() {
+        val client = onlineApi ?: return
+        val dirty = reads.dirtyIds()
+        if (dirty.isEmpty()) return
+        viewModelScope.launch {
+            var changed = false
+            for (volId in dirty) {
+                val st = reads.status(volId)
+                val ok = runCatching {
+                    when (st) {
+                        io.github.gwenvador.bullarr.data.ReadStatus.Read ->
+                            client.postObject("api/volumes/$volId/read-status", org.json.JSONObject().put("read", true))
+                        io.github.gwenvador.bullarr.data.ReadStatus.Unread ->
+                            client.postObject("api/volumes/$volId/read-status", org.json.JSONObject().put("read", false))
+                        is io.github.gwenvador.bullarr.data.ReadStatus.InProgress ->
+                            client.postObject("api/volumes/$volId/reader/progress", org.json.JSONObject().put("page", st.page + 1).put("completed", false))
+                    }
+                }.isSuccess
+                if (ok) { reads.clearDirty(volId); changed = true }
+            }
+            if (changed) progressVersion++
+        }
+    }
     private fun clearLibCache() {
         libCacheDir.listFiles()?.forEach { it.delete() }
         io.github.gwenvador.bullarr.data.CoverLoader.clearDisk()
@@ -57,7 +149,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         settings.password = pass
         settings.sessionCookie = cookie
         api = buildApi()
-        seriesByLibrary.clear(); seriesDetailCache.clear()
+        seriesByLibrary.clear(); seriesDetailCache.clear(); clearNewsCache()
         libraries = emptyList(); series = emptyList(); libraryError = null; selectedLibrary = null
         role = null; profileName = null; avatarUrl = null
     }
@@ -147,6 +239,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val offline = io.github.gwenvador.bullarr.data.OfflineManager(
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate),
         { api }, io.github.gwenvador.bullarr.data.OfflineStore(app),
+        onDownloaded = { meta -> meta.seriesId?.let { cacheSeriesDetailAsync(it) } },
     ).also { io.github.gwenvador.bullarr.data.DownloadService.manager = it }
 
     init {
@@ -154,6 +247,60 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             androidx.compose.runtime.snapshotFlow { offline.active.values.any { it.error == null && !it.paused } }
                 .collect { running -> if (running) io.github.gwenvador.bullarr.data.DownloadService.start(app) }
+        }
+    }
+
+    // Mode hors ligne : pas de réseau, ou serveur Bullarr injoignable. L'app n'affiche alors que
+    // ce qui est disponible sur l'appareil (albums téléchargés, lecteur).
+    /** Un réseau est disponible (Wi-Fi, mobile, Ethernet, VPN). */
+    var hasNetwork by mutableStateOf(true); private set
+    /** Dernière sonde du serveur : il a répondu (même par une erreur HTTP). */
+    var serverReachable by mutableStateOf(true); private set
+    /** Connecté à un serveur mais sans pouvoir le joindre. */
+    val offlineMode: Boolean get() = api != null && (!hasNetwork || !serverReachable)
+    /** Client utilisable seulement quand le serveur est joignable. */
+    val onlineApi: BullarrApi? get() = api?.takeIf { !offlineMode }
+
+    init {
+        runCatching {
+            val cm = app.getSystemService(android.net.ConnectivityManager::class.java)
+            val networks = java.util.Collections.synchronizedSet(HashSet<android.net.Network>())
+            fun update() {
+                val now = networks.isNotEmpty()
+                viewModelScope.launch {
+                    val changed = now != hasNetwork
+                    hasNetwork = now
+                    // Retour du réseau : on revérifie tout de suite le serveur.
+                    if (changed && now) probeServer()
+                }
+            }
+            hasNetwork = cm.activeNetwork != null
+            cm.registerNetworkCallback(
+                android.net.NetworkRequest.Builder().addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET).build(),
+                object : android.net.ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: android.net.Network) { networks.add(network); update() }
+                    override fun onLost(network: android.net.Network) { networks.remove(network); update() }
+                },
+            )
+        }
+    }
+
+    /** Vérifie que le serveur répond (timeout court) ; toute réponse HTTP compte comme joignable. */
+    suspend fun probeServer() {
+        val client = api ?: run { serverReachable = true; return }
+        if (!hasNetwork) { serverReachable = false; return }
+        val url = runCatching { client.absoluteUrl("api/auth/me") }.getOrNull() ?: return
+        serverReachable = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                BullarrApi.client.newBuilder()
+                    .connectTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+                    .readTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
+                    .callTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                    .build()
+                    .newCall(okhttp3.Request.Builder().url(url).header("Accept", "application/json").build())
+                    .execute().close()
+                true
+            } catch (_: java.io.IOException) { false }
         }
     }
 
@@ -239,14 +386,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return null
     }
 
-    /** Rubriques de la barre du bas selon le rôle. */
-    fun sections(): List<Section> =
-        if (isReader) listOf(Section.Library, Section.Requests, Section.Config)
-        else listOf(Section.Library, Section.Search, Section.Tracking, Section.Actions, Section.Config)
+    /** Rubriques de la barre du bas selon le rôle et l'état de connexion. */
+    fun sections(): List<Section> = when {
+        offlineMode -> listOf(Section.Library, Section.Config)
+        isReader -> listOf(Section.Library, Section.Requests, Section.Config)
+        else -> listOf(Section.Library, Section.Search, Section.Tracking, Section.Actions, Section.Config)
+    }
 
-    /** Sous-onglets d'une rubrique selon le rôle (les réglages du serveur sont réservés aux administrateurs). */
-    fun subsOf(s: Section): List<String> =
-        if (s == Section.Config && isReader) listOf("Profil", "Apparence", "À propos") else s.subs
+    /** Sous-onglets d'une rubrique selon le rôle et le mode hors ligne. */
+    fun subsOf(s: Section): List<String> = when {
+        s == Section.Config && offlineMode -> listOf("Profil", "Apparence", "Upscaling", "À propos")
+        s == Section.Config && isReader -> listOf("Profil", "Apparence", "À propos")
+        else -> s.subs
+    }
 
     /** Demandes de BD et de comptes à valider (administrateurs). */
     var requestCount by androidx.compose.runtime.mutableIntStateOf(0)
@@ -329,6 +481,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var libraryCellSize by mutableStateOf(libPrefs.getFloat("cellSize", 108f))
         private set
     fun chooseLibraryCellSize(dp: Float) { libraryCellSize = dp; libPrefs.edit().putFloat("cellSize", dp).apply() }
+
+    /** Hors ligne en grille de miniatures plutôt qu'en liste ; conservé entre les ouvertures. */
+    var offlineGrid by mutableStateOf(libPrefs.getBoolean("offlineGrid", false))
+        private set
+    fun chooseOfflineGrid(on: Boolean) { offlineGrid = on; libPrefs.edit().putBoolean("offlineGrid", on).apply() }
+    var offlineCellSize by mutableStateOf(libPrefs.getFloat("offlineCellSize", 108f))
+        private set
+    fun chooseOfflineCellSize(dp: Float) { offlineCellSize = dp; libPrefs.edit().putFloat("offlineCellSize", dp).apply() }
+
+    // Cache mémoire de Nouveautés : évite de recharger et perdre l'état en changeant d'onglet.
+    val newsFeeds = androidx.compose.runtime.mutableStateMapOf<io.github.gwenvador.bullarr.data.NewsType, List<io.github.gwenvador.bullarr.data.NewsItem>>()
+    val newsInlineOrigins = androidx.compose.runtime.mutableStateMapOf<String, org.json.JSONObject>()
+    var newsRssNote by mutableStateOf<String?>(null)
+    var newsHasMoreEbdz by mutableStateOf(false)
+    var newsFullWindow by mutableStateOf(false)
+    var newsDaysWindow by androidx.compose.runtime.mutableIntStateOf(60)
+    fun clearNewsCache() {
+        newsFeeds.clear(); newsInlineOrigins.clear()
+        newsRssNote = null; newsHasMoreEbdz = false; newsFullWindow = false; newsDaysWindow = 60
+    }
     fun setSort(o: LibrarySort, desc: Boolean) {
         sort = o; sortDesc = desc
         libPrefs.edit().putString("sort", o.name).putBoolean("sortDesc", desc).apply()
@@ -352,6 +524,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             (seriesByLibrary[target.id] ?: readLibCache("series_${target.id}")?.let { runCatching { parseSeriesList(it) }.getOrNull() })
                 ?.let { series = it; seriesByLibrary[target.id] = it }
         }
+        // Hors ligne : s'arrête au cache disque sans tenter d'appel réseau ni afficher d'erreur.
+        if (offlineMode) { libraryError = null; libraryLoading = false; return }
         libraryLoading = true; libraryError = null
         viewModelScope.launch {
             try {

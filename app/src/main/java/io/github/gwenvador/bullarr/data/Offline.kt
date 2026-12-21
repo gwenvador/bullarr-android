@@ -99,6 +99,7 @@ class OfflineManager(
     private val scope: CoroutineScope,
     private val api: () -> BullarrApi?,
     val store: OfflineStore,
+    private val onDownloaded: ((ReaderMeta) -> Unit)? = null,
 ) {
     val active = mutableStateMapOf<Int, OfflineProgress>()
     val titles = mutableStateMapOf<Int, String>()
@@ -149,6 +150,7 @@ class OfflineManager(
                     }
                 }
                 store.saveMeta(meta)
+                onDownloaded?.invoke(meta)
                 withContext(Dispatchers.Main) { active.remove(volumeId); version++ }
             } catch (e: CancellationException) {
                 withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) {

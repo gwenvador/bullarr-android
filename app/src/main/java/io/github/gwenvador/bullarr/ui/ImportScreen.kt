@@ -159,11 +159,11 @@ fun androidx.compose.foundation.lazy.LazyListScope.importItems(info: ImportInfo)
                     }
                 }
             }
-            counts?.takeIf { it.waitingFiles > 0 || it.awaitingDiscovery > 0 }?.let { c ->
+            counts?.takeIf { it.awaitingDiscovery > 0 }?.let { c ->
                 item {
                     Text(
-                        "${c.waitingFiles} fichier(s) en attente d'import · ${c.awaitingDiscovery} téléchargement(s) pas encore repéré(s) sur le disque",
-                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        "${c.awaitingDiscovery} téléchargement(s) pas encore repéré(s) sur le disque",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }

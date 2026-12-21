@@ -7,6 +7,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- Détection du mode hors ligne : seuls les albums téléchargés sont alors affichés. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
 
     <!-- Navigateur par défaut (connexion SSO) : sans ça, Android 11+ cache les autres applis. -->

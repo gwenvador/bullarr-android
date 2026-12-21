@@ -89,6 +89,38 @@ class ReadingProgress(context: Context) {
     fun markRead(volumeId: Int) { prefs.edit().remove("page_$volumeId").putBoolean("read_$volumeId", true).apply(); dropRecent(volumeId) }
     fun markUnread(volumeId: Int) { prefs.edit().remove("page_$volumeId").remove("read_$volumeId").apply(); dropRecent(volumeId) }
 
+    /** Marque un tome comme modifié localement hors ligne (à synchroniser dès que le serveur est joignable). */
+    fun markDirty(volumeId: Int) {
+        val next = HashSet(prefs.getStringSet("dirty_vols", emptySet()).orEmpty()).apply { add(volumeId.toString()) }
+        prefs.edit().putStringSet("dirty_vols", next).apply()
+    }
+
+    fun clearDirty(volumeId: Int) {
+        val cur = prefs.getStringSet("dirty_vols", null) ?: return
+        val key = volumeId.toString()
+        if (key !in cur) return
+        val next = HashSet(cur).apply { remove(key) }
+        prefs.edit().putStringSet("dirty_vols", next).apply()
+    }
+
+    fun dirtyIds(): Set<Int> = prefs.getStringSet("dirty_vols", emptySet()).orEmpty().mapNotNull { it.toIntOrNull() }.toSet()
+
+    /** Applique l'état de lecture venant du serveur / Komga (pages 1-based). */
+    fun applyServerStatus(volumeId: Int, pageCount: Int, completed: Boolean, page1Based: Int) {
+        prefs.edit().apply {
+            when {
+                completed -> { remove("page_$volumeId"); putBoolean("read_$volumeId", true) }
+                page1Based > 0 -> {
+                    val maxIdx = (pageCount - 1).coerceAtLeast(0)
+                    putInt("page_$volumeId", (page1Based - 1).coerceIn(0, maxIdx))
+                    remove("read_$volumeId")
+                }
+                else -> { remove("page_$volumeId"); remove("read_$volumeId") }
+            }
+        }.apply()
+        if (completed || page1Based <= 0) dropRecent(volumeId)
+    }
+
     fun status(volumeId: Int): ReadStatus = when {
         get(volumeId) != null -> ReadStatus.InProgress(get(volumeId)!!)
         prefs.getBoolean("read_$volumeId", false) -> ReadStatus.Read

@@ -215,7 +215,7 @@ fun ReaderSettingsScreen(vm: AppViewModel) {
     ) {
         UpscaleSettings(vm)
         UpscaleTestCard(vm)
-        if (!vm.isReader) {
+        if (!vm.isReader && !vm.offlineMode) {
             androidx.compose.material3.HorizontalDivider(Modifier.padding(vertical = 8.dp))
             ServerUpscaleSettings(vm)
         }
@@ -226,9 +226,9 @@ fun ReaderSettingsScreen(vm: AppViewModel) {
 @Composable
 fun UpscaleSettings(vm: AppViewModel) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    androidx.compose.runtime.LaunchedEffect(vm.api) {
+    androidx.compose.runtime.LaunchedEffect(vm.onlineApi) {
         io.github.gwenvador.bullarr.data.Upscaler.load(context)
-        vm.api?.let { io.github.gwenvador.bullarr.data.Upscaler.syncThreshold(context, it) }
+        vm.onlineApi?.let { io.github.gwenvador.bullarr.data.Upscaler.syncThreshold(context, it) }
     }
     val up = io.github.gwenvador.bullarr.data.Upscaler
     val cs = MaterialTheme.colorScheme
@@ -461,14 +461,26 @@ fun TopicTag(text: String, modifier: Modifier = Modifier) {
     }
 }
 
-/** Couverture chargée depuis Bullarr, avec un dos de livre neutre en attendant. */
+/** Couverture chargée depuis Bullarr (ou fichier local de secours hors ligne), avec un dos de livre neutre en attendant. */
 @Composable
-fun Cover(url: String?, width: Dp, modifier: Modifier = Modifier) {
+fun Cover(url: String?, width: Dp, modifier: Modifier = Modifier, fallbackFile: java.io.File? = null) {
     val height = width * 1.38f
     val px = with(LocalDensity.current) { width.roundToPx() }
-    var bitmap by remember(url) { mutableStateOf(url?.let { CoverLoader.cached(it) }) }
-    LaunchedEffect(url) {
+    var bitmap by remember(url, fallbackFile) { mutableStateOf(url?.let { CoverLoader.cached(it) }) }
+    LaunchedEffect(url, fallbackFile) {
         if (url != null && bitmap == null) bitmap = CoverLoader.load(url, px)
+        if (bitmap == null && fallbackFile != null && fallbackFile.isFile) {
+            bitmap = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    android.graphics.BitmapFactory.decodeFile(fallbackFile.path, o)
+                    var s = 1
+                    val target = px.coerceAtLeast(240)
+                    while (o.outWidth / (s * 2) >= target) s *= 2
+                    android.graphics.BitmapFactory.decodeFile(fallbackFile.path, android.graphics.BitmapFactory.Options().apply { inSampleSize = s })
+                }.getOrNull()
+            }
+        }
     }
     Box(
         modifier.size(width, height).clip(RoundedCornerShape(4.dp)).background(MaterialTheme.colorScheme.surfaceVariant),

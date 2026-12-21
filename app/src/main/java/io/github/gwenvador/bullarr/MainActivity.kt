@@ -153,7 +153,24 @@ private fun BullarrApp(vm: AppViewModel = viewModel()) {
     }
 
     val openSeries: (Int, String) -> Unit = { id, title -> vm.openSeriesById(id, title) }
-    androidx.compose.runtime.LaunchedEffect(vm.api) { vm.loadMe() }
+    androidx.compose.runtime.LaunchedEffect(vm.api, vm.offlineMode) {
+        if (!vm.offlineMode) {
+            vm.loadMe()
+            vm.syncDirtyReadingProgress()
+        } else {
+            // Hors ligne : rester sur Bibliothèque ou Réglages, fermer une série sans copie locale.
+            if (vm.section !in vm.sections()) vm.section = Section.Library
+            vm.subTab[Section.Library] = 0
+            vm.openSeries?.let { s ->
+                if (vm.offlineFirstCoverFile(s.id, s.title) == null) vm.openSeries = null
+            }
+            val cfgSubs = vm.subsOf(Section.Config)
+            val curCfg = vm.subTab[Section.Config] ?: 0
+            if (curCfg !in cfgSubs.indices) vm.subTab[Section.Config] = 0
+        }
+    }
+    // Sonde du serveur : toutes les 15 s hors ligne (pour revenir vite en ligne), toutes les 60 s sinon.
+    io.github.gwenvador.bullarr.ui.Polling(if (vm.offlineMode) 15_000 else 60_000, Pair(vm.api, vm.offlineMode)) { vm.probeServer() }
     BackHandler(enabled = vm.openSeries != null) { vm.openSeries = null }
     BackHandler(enabled = vm.openSeries == null && vm.section != Section.Library) { vm.section = Section.Library }
     BackHandler(enabled = vm.openSeries == null && vm.section == Section.Library && (vm.subTab[Section.Library] ?: 0) != 0) { vm.subTab[Section.Library] = 0 }
@@ -191,7 +208,9 @@ private fun BullarrApp(vm: AppViewModel = viewModel()) {
                     })
                 } else {
                     val section = vm.section
-                    io.github.gwenvador.bullarr.ui.Polling(60_000, vm.api) { vm.refreshBadges() }
+                    io.github.gwenvador.bullarr.ui.Polling(60_000, Pair(vm.api, vm.offlineMode)) {
+                        if (!vm.offlineMode) vm.refreshBadges()
+                    }
                     Column(Modifier.fillMaxSize()) {
                         val sub = vm.subTab[section] ?: 0
                         val subs = vm.subsOf(section)
